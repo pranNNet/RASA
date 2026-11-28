@@ -1,0 +1,33 @@
+# Profiling config: time and peak GPU memory of one step per model (evaluation/profile_models.py)
+data: experiments/RASA/dataset_config.yaml
+frames: [0, 50, 100, 150]   # frames of the first test sample, stacked as one batch (real masks). Guess: spread over the rollout
+n_warm: 3
+n_rep: 10
+backward: true              # also time forward + backward of one step (training cost)
+execution:                  # set on every model, overriding its own config
+  chunk_size: 32768
+  checkpoint: true          # only matters for backward
+out: results/profile.yaml
+
+# part label -> names timed inside one step. A name is a submodule, a method or 'Module.method' of the
+# model, or a plain function in any model.* module. Names a model does not have are skipped.
+# Everything not listed (payload, to/from model vars, indexing) lands in 'other'.
+parts:
+  encoder: [Encoder, Lift]
+  router: [Router, Attention]
+  heads: [Heads, Heads.mix, Decoder]
+  gather: [gather, gather_stencil, gather_tiles, gather_e7, gather_faces]   # tile gather for BT/LS
+  masks: [masks, refinement_masks]
+  levels: [build_levels, level_consistency]   # building the levels, then level consistency
+  flux: [base_sends, with_edges, update_cells, edge_change]   # conservative models only
+  reflux: [reflux]
+
+models:
+  - {label: RASA, config: experiments/RASA/config.yaml}
+  - {label: RPA, config: experiments/RPA/config.yaml}
+  - {label: RPAC, config: experiments/RPAC/config.yaml}
+  - {label: RFA, config: experiments/RFA/config.yaml}
+  - {label: BT-RASA, config: experiments/BT-RASA/config.yaml}
+  - {label: BT-RASA-base, config: experiments/BT-RASA-base/config.yaml}
+  - {label: LS-RASA, config: experiments/LS-RASA/config.yaml}
+  - {label: LS-RASA-C, config: experiments/LS-RASA-C/config.yaml}

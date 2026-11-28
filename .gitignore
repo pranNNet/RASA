@@ -231,4 +231,5 @@ plots
 *.npz
 results
 archive
+tests
 

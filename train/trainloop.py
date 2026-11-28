@@ -2,7 +2,7 @@
 trainloop
 
 we trainin' yo
-Run from rasa/:  python -m train.train configs/training.yaml
+Run from rasa/:  python -m train.trainloop [--train experiments/RASA/train_config.yaml --model experiments/RASA/config.yaml --data experiments/RASA/dataset_config.yaml]
 '''
 import os
 import sys
@@ -16,16 +16,31 @@ from torch.utils.tensorboard import SummaryWriter
 from preprocess.data import load_config, load_window, sample_path, split_indices
 from model.rasa import RASA
 from model.rpa.rpa import RPA
-# from model.rpac.rpac import RPAC
-# from model.rfa.rfa import RFA
+from model.rpac.rpac import RPAC
+from model.rfa.rfa import RFA
 from model.bt_rasa.bt_rasa import BTRASA, BTRASABase
+from model.ls_rasa.ls_rasa import LSRASA
+from model.ls_rasa.ls_rasa_c import LSRASAC
 from train.dataset import RASADataset
 from train.loss import per_level_loss
 
 STAGES = ['stage1', 'stage2', 'stage3'] #should be an input parameter to the training
-MODELS = {'RASA': RASA, 'RPA': RPA, 'BT-RASA': BTRASA, 'BT-RASA-base': BTRASABase}   #'RPAC': RPAC, 'RFA': RFA, model_cfg['type'] -> class
+MODELS = {'RASA': RASA, 'RPA': RPA, 'RPAC': RPAC, 'RFA': RFA, 'BT-RASA': BTRASA, 'BT-RASA-base': BTRASABase,
+          'LS-RASA': LSRASA, 'LS-RASA-C': LSRASAC}   # model_cfg['type'] -> class
 
 # Helper
+def span(model, k):
+    '''
+    snapshots covered by one model call at step k (LS-RASA). Other models: k = 1, span 1.
+    With subcycling one call steps the coarsest level once, so it covers 2^(M-1) k snapshots.
+    '''
+    sub = model.cfg.get('step', {}).get('subcycle', False)
+    return k * (2 ** (model.cfg['refine']['n_levels'] - 1) if sub else 1)
+
+def step_kw(model, k):
+    '''model call arguments for step k: only the LS models take k'''
+    return {'k': k} if 'step' in model.cfg else {}
+
 def full_fp32(seed):
     '''
     No TF32 anywhere: matmuls and convs stay in true float32
@@ -115,13 +130,19 @@ def run_stage(model, stage_name,
     boundary_weight = train_cfg['loss']['boundary_weight']
     level_weight = train_cfg['loss']['level_weight']
     grad_weight = train_cfg['loss']['grad_weight']
+    inv_k = train_cfg['loss'].get('inv_k_weight', False)     # LS-RASA gate 4: weight each step's loss by 1/k
     metric = 'val_loss' if stage_name =='stage1' else 'rollout_l1'
+
+    # LS-RASA: k drawn per batch from 1..k_max; a window holds K_max calls at the largest step
+    k_max = train_cfg[stage_name].get('k_max', 1)
+    frames = train_cfg[stage_name]['K_max'] * span(model, k_max)
+    k_val = k_max                                           # validation at the stage's largest step
 
     # LOAD DATA
     train_DS = RASADataset(
                 data_cfg=data_cfg, 
                 split='train',
-                K_max=train_cfg[stage_name]['K_max']
+                K_max=frames
             )
     train_DL = DataLoader(
         dataset=train_DS,
@@ -136,16 +157,17 @@ def run_stage(model, stage_name,
         RASADataset(
             data_cfg=data_cfg, 
             split='val',
-            K_max=train_cfg[stage_name]['K_max']
+            K_max=frames
         ),
         batch_size=batch_size,
         num_workers=num_workers
     )
 
+    s_val = span(model, k_val)
     rollouts = load_rollouts(
         data_cfg=data_cfg,
-        steps=train_cfg['val']['rollout_steps']
-    )
+        steps=train_cfg['val']['rollout_steps'] * s_val
+    )[:, ::s_val]                                           # frames one model call apart
 
     # OPTIMIZER & SCHEDULER
     optimizer = torch.optim.AdamW(params=model.parameters(), 
@@ -173,6 +195,8 @@ def run_stage(model, stage_name,
         for x in train_DL:
             
             K = int(torch.randint(1, train_cfg[stage_name]['K_max'] + 1, ()))
+            k = int(torch.randint(1, k_max + 1, ()))
+            x = x[:, ::span(model, k)]                      # frames one model call apart
             cuda = device == 'cuda'
             if cuda:
                 torch.cuda.synchronize()
@@ -187,7 +211,9 @@ def run_stage(model, stage_name,
                 boundary_weight=boundary_weight,
                 level_weight=level_weight,
                 grad_weight=grad_weight,
-                clip=train_cfg['optim']['grad_clip']
+                clip=train_cfg['optim']['grad_clip'],
+                kw=step_kw(model, k),
+                weight=1 / k if inv_k else 1.0
             )
             if cuda:
                 torch.cuda.synchronize()
@@ -200,6 +226,7 @@ def run_stage(model, stage_name,
                            'train/grad_norm': grad_norm,
                            'train/lr': scheduler.get_last_lr()[0],
                            'train/K': K,
+                           'train/k': k,
                            'perf/step_time_s': step_time,             # one optimiser step (K model steps)
                            'perf/time_per_model_step_s': step_time / K}
                 if cuda:
@@ -210,6 +237,8 @@ def run_stage(model, stage_name,
                 scalars.update({f'queries/level{l}': int(M.sum()) for l, M in enumerate(out['masks'])})
                 # conservative variants: floored cells per level (the only step that breaks conservation)
                 scalars.update({f'floor/level{l}': n for l, n in enumerate(out.get('floor', []))})
+                # LS models: blocks redone by E2 (only when e2.enabled, so normally empty in training)
+                scalars.update({f'e2/level{l}': sum(c[0] for c in cs if c) for l, cs in enumerate(out.get('e2', []))})
                 for k, v in scalars.items():
                     writer.add_scalar(k, v, step)
 
@@ -221,7 +250,9 @@ def run_stage(model, stage_name,
             boundary_weight=boundary_weight,
             level_weight=level_weight,
             grad_weight=grad_weight,
-            device=device
+            device=device,
+            kw=step_kw(model, k_val),
+            s=s_val
         )
 
         # logging validate
@@ -248,20 +279,23 @@ def run_stage(model, stage_name,
 
     return step
 
-def train_step(model, optimizer, scheduler, x, K, boundary_weight, level_weight, grad_weight, clip):
+def train_step(model, optimizer, scheduler, x, K, boundary_weight, level_weight, grad_weight, clip,
+               kw=None, weight=1.0):
     '''
-    x [B, K_max+1, 4, N, N] raw frames. K-1 steps without grad, then one trained step.
+    x [B, >= K+1, 4, N, N] raw frames, one model call apart. K-1 steps without grad, then one trained step.
+    kw: model call arguments (LS models: {'k': k}), weight: loss weight (LS gate 4: 1/k)
     -> loss, parts, grad norm before clipping, out
     '''
-   
+    kw = kw or {}
     X = x[:, 0]
     with torch.no_grad():
        for _ in range(K-1):
-           X = X + model(X)
+           X = X + model(X, **kw)
 
-    dX, out = model(X, return_levels=True)
+    dX, out = model(X, return_levels=True, **kw)
     loss, parts = per_level_loss(model, out, x[:, K], boundary_weight,
                                  level_weight=level_weight, grad_weight=grad_weight, X_pred=X + dX)
+    loss = weight * loss
 
     optimizer.zero_grad(set_to_none=True)
     loss.backward()
@@ -271,18 +305,21 @@ def train_step(model, optimizer, scheduler, x, K, boundary_weight, level_weight,
     return loss.item(), parts, grad_norm.item(), out
 
 @torch.no_grad()
-def validate(model,val_DL, rollouts, batch_size, boundary_weight, level_weight, grad_weight, device = 'cpu'):
+def validate(model,val_DL, rollouts, batch_size, boundary_weight, level_weight, grad_weight, device = 'cpu',
+             kw=None, s=1):
     '''
+    kw: model call arguments (LS models: {'k': k}), s: snapshots per call (val windows and rollouts)
     -> metrics, and (predicted X, true X, masks) of val sample 0 at the last rollout step
     '''
+    kw = kw or {}
     model.eval()
     mv = model.to_model_vars
 
     # single step on every val window
     losses, L1s = [], []
     for x in val_DL:
-        X0, X1 = x[:, 0].to(device), x[:, 1].to(device)
-        dX, out = model(X0, return_levels=True)
+        X0, X1 = x[:, 0].to(device), x[:, s].to(device)
+        dX, out = model(X0, return_levels=True, **kw)
 
         losses.append(per_level_loss(model, out, X1, boundary_weight,
                                      level_weight=level_weight, grad_weight=grad_weight, X_pred=X0 + dX)[0].item())
@@ -294,8 +331,8 @@ def validate(model,val_DL, rollouts, batch_size, boundary_weight, level_weight, 
         r = r.to(device)
         X = r[:, 0]
         for _ in range(r.shape[1] - 2):
-            X = X + model(X)
-        dX, out = model(X, return_levels=True) 
+            X = X + model(X, **kw)
+        dX, out = model(X, return_levels=True, **kw)
         X = X + dX
 
         e = (mv(X) - mv(r[:, -1])).abs().mean(dim=(1, 2, 3)) # [b], NaN if it blows up
@@ -334,13 +371,13 @@ def load_rollouts(data_cfg, steps):
 if __name__ == '__main__':
     import argparse
     p = argparse.ArgumentParser()
-    p.add_argument('--train', default='./experiments/rasa/train_config.yaml')
-    p.add_argument('--model', default='./experiments/rasa/config.yaml')
-    p.add_argument('--data', default='./experiments/rasa/dataset_config.yaml')
+    p.add_argument('--train', default='./experiments/RASA/train_config.yaml')
+    p.add_argument('--model', default='./experiments/RASA/config.yaml')
+    p.add_argument('--data', default='./experiments/RASA/dataset_config.yaml')
     p.add_argument('--restart', action='store_true', help='resume from last.pt if it exists')
     args = p.parse_args()
  
-    torch.cuda.set_per_process_memory_fraction(0.99)   # cap PyTorch at 95% of the GPU's memory
+    # torch.cuda.set_per_process_memory_fraction(0.99)   # cap PyTorch at 95% of the GPU's memory
     # torch.cuda.memory._record_memory_history(max_entries=100000)
     # try:
     train_RASA(train_cfg_path=args.train,

@@ -157,12 +157,10 @@ def evaluate_model(model, model_cfg, data_cfg, ev, device='cpu'):
     return r
 
 def load_model(model_cfg, device='cpu'):
-    '''Class from model_cfg['name'], weights from <model_save_dir>/model.pt'''
+    '''Class from model_cfg['type'] (train.trainloop.MODELS), weights from <model_save_dir>/model.pt'''
     import torch
-    from model.rasa import RASA
-    from model.rpa.rpa import RPA
-    Model = {'RASA': RASA, 'RPA': RPA}.get(model_cfg['type'], RASA)   # e.g. RASA_uniform128 -> RASA
-    model = Model(model_cfg).to(device)
+    from train.trainloop import MODELS
+    model = MODELS[model_cfg['type']](model_cfg).to(device)
     path = os.path.join(model_cfg['model_save_dir'], 'model.pt')
     model.load_state_dict(torch.load(path, map_location=device))
     return model.eval()
