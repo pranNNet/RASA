@@ -6,6 +6,7 @@ W: raw primitives (rho, u, v, P) [4, n, n], axis 1 = x, axis 2 = y.
 '''
 import numpy as np
 
+
 def crop(W, region):
     '''[4, N, N] -> [4, n, n]: region [x0, x1, y0, y1] as fractions of the domain (None = whole domain)'''
     if region is None:
@@ -14,9 +15,11 @@ def crop(W, region):
     x0, x1, y0, y1 = (int(round(f * N)) for f in region)
     return W[:, x0:x1, y0:y1]
 
+
 def vorticity(W, dx):
     '''[4, n, n] -> [n, n]: dv/dx - du/dy. Central differences, one-sided at the edges (outflow domain).'''
     return np.gradient(W[2], dx, axis=0) - np.gradient(W[1], dx, axis=1)
+
 
 def ke_spectrum(W):
     '''
@@ -35,6 +38,7 @@ def ke_spectrum(W):
         p = 0.5 * np.abs(np.fft.fft2((W[c] - W[c].mean()) * win)) ** 2 / n ** 4
         E += np.bincount(K[keep], p[keep], minlength=n // 2)
     return E
+
 
 def sharpness(W, dx, k_high):
     '''[4, n, n] -> dict: peak_vort (max |w|),

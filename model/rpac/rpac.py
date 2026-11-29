@@ -21,15 +21,16 @@ from model.flux.update import conservative_forward
 DIRS = [(7, 0, 1), (1, 0, -1), (5, 1, 1), (3, 1, -1)]
 
 
-def base_sends(taps, gamma):
+def base_sends(taps, gamma, beta=1.0):
     '''
-    taps [Q, 17, 4] model variables -> Rusanov split sends [Q, 4 dirs, 4 vars] (scaled conserved)
+    taps [Q, K, 4] model variables -> Rusanov split sends [Q, 4 dirs, 4 vars] (scaled conserved)
     face speed = max of |u_n| + c of the cell and that neighbour, so both sides use the same one
+    beta: weight on the dissipation part 1/2 lam Q (LS-RASA-C). 1 = Rusanov, 0 = central flux
     '''
     Rc = taps[:, CENTER]
     out = []
     for k, d, s in DIRS:
-        lam = torch.maximum(speed(Rc, d), speed(taps[:, k], d))
+        lam = beta * torch.maximum(speed(Rc, d), speed(taps[:, k], d))
         out.append(send(Rc, lam, d, s, gamma))
     return torch.stack(out, dim=1)
 

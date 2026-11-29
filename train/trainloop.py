@@ -300,6 +300,11 @@ def train_step(model, optimizer, scheduler, x, K, boundary_weight, level_weight,
     optimizer.zero_grad(set_to_none=True)
     loss.backward()
     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), clip)
+    if not (loss.isfinite() and grad_norm.isfinite()):     # skip the update so one bad batch can't NaN the weights
+        print(f'non-finite step skipped: loss {loss.item()}, grad_norm {grad_norm.item()}, K {K}', flush=True)
+        torch.save({'x': x.cpu(), 'K': K}, 'nan_batch.pt')  # last bad batch, for debugging
+        optimizer.zero_grad(set_to_none=True)
+        return loss.item(), parts, grad_norm.item(), out
     optimizer.step()
     scheduler.step()
     return loss.item(), parts, grad_norm.item(), out
@@ -371,19 +376,19 @@ def load_rollouts(data_cfg, steps):
 if __name__ == '__main__':
     import argparse
     p = argparse.ArgumentParser()
-    p.add_argument('--train', default='./experiments/RASA/train_config.yaml')
-    p.add_argument('--model', default='./experiments/RASA/config.yaml')
-    p.add_argument('--data', default='./experiments/RASA/dataset_config.yaml')
+    p.add_argument('--train', default='./experiments/rasa/train_config.yaml')
+    p.add_argument('--model', default='./experiments/rasa/config.yaml')
+    p.add_argument('--data', default='./experiments/rasa/dataset_config.yaml')
     p.add_argument('--restart', action='store_true', help='resume from last.pt if it exists')
     args = p.parse_args()
  
-    # torch.cuda.set_per_process_memory_fraction(0.99)   # cap PyTorch at 95% of the GPU's memory
-    # torch.cuda.memory._record_memory_history(max_entries=100000)
-    # try:
-    train_RASA(train_cfg_path=args.train,
-                model_cfg_path=args.model,
-                data_cfg_path=args.data,
-                restart=args.restart)
-    # except torch.cuda.OutOfMemoryError:
-    #     torch.cuda.memory._dump_snapshot('oom.pickle')
-    #     raise
+    torch.cuda.set_per_process_memory_fraction(0.99)   # cap PyTorch at 95% of the GPU's memory
+    torch.cuda.memory._record_memory_history(max_entries=100000)
+    try:
+        train_RASA(train_cfg_path=args.train,
+                   model_cfg_path=args.model,
+                   data_cfg_path=args.data,
+                   restart=args.restart)
+    except torch.cuda.OutOfMemoryError:
+        torch.cuda.memory._dump_snapshot('oom.pickle')
+        raise

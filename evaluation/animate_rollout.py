@@ -1,11 +1,12 @@
 '''
 animate_rollout.py
 
-Roll a trained RASA or RPA checkpoint out from frame 0 of one test sample and save
+Roll any trained checkpoint (RASA, RPA, BT-RASA, BT-RASA-base, RPA-C, RFA) out from frame 0 of one test sample and save
 an animation: predicted log rho | true log rho | |error| | level map (0 = L0, 1 = L1, 2 = L2).
 
 Run from rasa/:
-python -m evaluation.animate_rollout --model ./experiments/rpav1.1/config.yaml --ckpt checkpoints/v1.1_RPA/stage3_best.pt --sample 0 --steps 200 --out rollout.mp4
+  python -m evaluation.animate_rollout --model ./experiments/BT-RASA/config.yaml \
+      --ckpt checkpoints/BT-RASA/stage3_best.pt --sample 0 --steps 100 --out rollout.gif
 --sample is the index inside the test split (0 = first test sample). Use .mp4 for --out if ffmpeg is installed.
 '''
 import matplotlib
@@ -14,11 +15,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.animation import FuncAnimation
 
-import argparse
-import torch
-from preprocess.data import load_config, load_window, sample_path, split_indices
-from model.rasa import RASA
-from model.rpa.rpa import RPA
 
 def rollout(model, X0, steps):
     '''
@@ -39,6 +35,7 @@ def rollout(model, X0, steps):
         levels.append(level_map(model(X, return_levels=True)[1]['masks'], X.shape[-1]))
     return np.stack(pred), np.stack(levels)
 
+
 def level_map(masks, N):
     '''masks: list of M bool tensors [1, N/2^l, N/2^l] (finest first) -> [N, N] int level per fine cell'''
     L = np.zeros((N, N), dtype=int)
@@ -47,11 +44,13 @@ def level_map(masks, N):
         L += l * np.kron(M[0].cpu().numpy(), np.ones((s, s), dtype=bool))
     return L
 
-def animate(pred, true, levels, out, fps=10):
+
+def animate(pred, true, levels, out, fps=10, horizon=None):
     '''
     pred [T, 4, N, N], true [T_true <= T, 4, N, N] raw (rho, u, v, P); levels [T, N, N] int or None
     Saves the animation to out (.gif or .mp4). Colour limits are fixed over all frames.
     Frames past the end of true show a blank true panel and no error.
+    horizon: last step seen in training; later frames are labelled EXTRAPOLATING in red.
     '''
     T_true = len(true)
     true = np.concatenate([true, np.full((len(pred) - T_true,) + true.shape[1:], np.nan, true.dtype)])
@@ -80,34 +79,43 @@ def animate(pred, true, levels, out, fps=10):
         for im, (a, _, _) in zip(ims, panels):
             im.set_data(a[k].T)
         e = f'mean |error| = {np.nanmean(err[k]):.3g}' if k < T_true else 'past end of data'
-        label.set_text(f'step {k}   {e}')
+        past = horizon is not None and k > horizon
+        label.set_text(f'step {k}   {e}' + (f'   EXTRAPOLATING (trained to step {horizon})' if past else ''))
+        label.set_color('red' if past else 'black')
         return ims
 
     FuncAnimation(fig, frame, frames=len(pred), blit=False).save(out, fps=fps)
     plt.close(fig)
 
-if __name__ == '__main__':
 
+if __name__ == '__main__':
+    import argparse
+    import torch
+    from preprocess.data import load_config, load_window, sample_path, split_indices
+    from evaluation.evaluate import load_model
 
     p = argparse.ArgumentParser()
-    p.add_argument('--model', default='./experiments/rpav1.1/config.yaml')
-    p.add_argument('--data', default='./experiments/rpav1.1/dataset_config.yaml')
+    p.add_argument('--model', default='./experiments/bt_rasa/config.yaml')
+    p.add_argument('--data', default='./experiments/rasa/dataset_config.yaml')
     p.add_argument('--ckpt', required=True)
     p.add_argument('--sample', type=int, default=0, help='index inside the test split')
+    p.add_argument('--file', default=None, help='path to one sample .h5 (overrides --sample), e.g. a longer run')
     p.add_argument('--steps', type=int, default=100)
     p.add_argument('--out', default='rollout.gif')
     p.add_argument('--fps', type=int, default=10)
     args = p.parse_args()
 
     model_cfg, data_cfg = load_config(args.model), load_config(args.data)
-    model = (RPA if model_cfg['type'] == 'RPA' else RASA)(model_cfg)
-    model.load_state_dict(torch.load(args.ckpt, map_location='cpu'))
+    model = load_model(model_cfg, 'cpu', args.ckpt)   # class from the config's type
     model.eval()
 
-    i = split_indices(data_cfg)['test'][args.sample]
-    true = load_window(sample_path(data_cfg, i), 0, args.steps, data_cfg['step_stride'], data_cfg['gamma'])
+    import h5py
+    with h5py.File(sample_path(data_cfg, split_indices(data_cfg)['train'][0])) as f:   # training horizon in model steps
+        horizon = (f['u'].shape[0] - 1) // data_cfg['step_stride']
+    path = args.file or sample_path(data_cfg, split_indices(data_cfg)['test'][args.sample])
+    true = load_window(path, 0, args.steps, data_cfg['step_stride'], data_cfg['gamma'])
     if len(true) - 1 < args.steps:   # the file has fewer frames: keep rolling out with no truth after that
         print(f'sample has only {len(true) - 1} true steps; steps after that have no truth to compare')
     pred, levels = rollout(model, true[0], args.steps)
-    animate(pred, true, levels, args.out, args.fps)
+    animate(pred, true, levels, args.out, args.fps, horizon)
     print('saved', args.out)

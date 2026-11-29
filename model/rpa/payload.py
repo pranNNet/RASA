@@ -1,5 +1,5 @@
 '''
-rpa.py
+payload.py
 
 RPA (Routed Payload Attention), v1's primary ablation. Replaces Encoder + CrossAttention + Decoder.
 - payload: the values the wave heads mix. Fixed stencil differences, no learned weights.
@@ -10,16 +10,15 @@ import torch
 
 from model.stencil import OFFSETS, CENTER
 
-
-
-def payload(taps):
+def payload(taps, offsets=OFFSETS):
     '''
-    taps [Q, 17, 4] (log rho', u', v', log P') from gather_stencil
+    taps [Q, K, 4] (log rho', u', v', log P') from gather_stencil (K = 17) or gather_e7 (K = 33)
+    offsets [K, 2] tap offsets in units of the level's spacing
     ->
     phi [Q, 17, 12] = [dR, dx*dR, dy*dR]
 
     - dR = (dlog rho, du/c_i, dv/c_i, dlog P), difference from the centre tap
-    - c_i in units of c_inf: c' = sqrt(P'/rho') = exp((log P' - log rho')/2)
+    - c_i in units of a_inf: c' = sqrt(P'/rho') = exp((log P' - log rho')/2)
     - dx = di (rows = x), dy = dj (columns = y), in units of the level's spacing
     '''
 
@@ -30,7 +29,5 @@ def payload(taps):
 
     dR = (taps - x_c[:, None]) * scale[:, None]     # [Q, 17, 4]
 
-    off = OFFSETS.to(taps)
-    return torch.cat([dR, off[:, 0, None] * dR, off[:, 1, None] * dR], dim=-1)    
-
-
+    off = offsets.to(taps)
+    return torch.cat([dR, off[:, 0, None] * dR, off[:, 1, None] * dR], dim=-1)

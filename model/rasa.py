@@ -16,6 +16,8 @@ from model.consistency import build_levels, level_consistency
 from model.refinement import refinement_masks
 from model.stencil import gather_stencil, CENTER
 
+
+
 class RASA(nn.Module):
     def __init__(self, cfg):
         super().__init__()
@@ -28,6 +30,7 @@ class RASA(nn.Module):
         self.out_scale = self.a_inf * cfg['physics']['domain']['dt'] / min(cfg['physics']['domain']['Ly'], cfg['physics']['domain']['Lx'])
 
         self.build_network(cfg)
+
 
     def build_network(self, cfg):
         '''
@@ -98,28 +101,31 @@ class RASA(nn.Module):
         taps, idx = gather_stencil(X, M)
         return taps, idx, None
 
-    def chunked_update(self, taps, l, return_attn=False):
+    def chunked_update(self, taps, l, return_attn=False, dt=None):
         '''
         local_update in chunks of execution.chunk_size cells (none set = one chunk).
         With execution.checkpoint and grad on, each chunk keeps only its inputs and
         redoes its forward pass during backward. Same outputs as local_update.
+        dt: step passed to local_update (LS-RASA). None = not passed, so other models are unchanged.
         '''
         ex = self.cfg.get('execution', {})
         size = ex.get('chunk_size') or len(taps)
         ckpt = ex.get('checkpoint', False) and torch.is_grad_enabled() and not return_attn
+        kw = {} if dt is None else {'dt': dt}
 
         xs, Ws = [], []
         for t in taps.split(size):
             if ckpt:
-                x, W = checkpoint(self.local_update, t, l, use_reentrant=False)
+                x, W = checkpoint(self.local_update, t, l, use_reentrant=False, **kw)
             else:
-                x, W = self.local_update(t, l, return_attn)
+                x, W = self.local_update(t, l, return_attn, **kw)
             xs.append(x)
             Ws.append(W)
 
         # attention maps: one list per chunk -> one tensor per layer
         W = [torch.cat(w) for w in zip(*Ws)]
         return torch.cat(xs), W
+
 
     def forward(self, X0, return_levels=False, return_attn=False):
         '''
@@ -152,6 +158,7 @@ class RASA(nn.Module):
             B = self.cfg['refine'].get('block_size')     # BT-RASA: None = per-cell masks
         )
 
+
         # ---- one network pass per level ----
         X_new, levels, attn = [], [], []
         for l, (X, M) in enumerate(zip(Xs, Ms)):
@@ -178,6 +185,7 @@ class RASA(nn.Module):
             levels.append((x_new,(b, i, j)))
             attn.append(W)
 
+
         # ---- Make the levels agree ----
         Y0 = level_consistency(X_new, Ms, self.gamma)[0]
 
@@ -190,3 +198,5 @@ class RASA(nn.Module):
         if return_attn:
             out['attn'] = attn
         return dX0, out
+
+

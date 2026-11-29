@@ -57,14 +57,14 @@ class BTRASA(RPA):
             r_max = cfg['stencil_heads']['r_max']
         )
 
-    def local_update(self, taps, l, return_attn=False):
+    def local_update(self, taps, l, return_attn=False, dt=None):
         '''
-        taps [Q, 17, 4] model variables, l level
+        taps [Q, K, 4] model variables (K = 17, or 33 in LS-RASA), l level, dt step (None = config dt)
         ->
-        x_new [Q, 4], W list: router maps [Q, 4, 17] per layer, then stencil-head maps [Q, H, 17]
+        x_new [Q, 4], W list: router maps [Q, 4, K] per layer, then stencil-head maps [Q, H, K]
         '''
-        phi = payload(taps)                         # [Q, 17, 12]
-        Eq, _, feat = self.Encoder(taps, phi, l)    # [Q, d], -, [Q, 17, 6]
+        phi = payload(taps, self.Heads.offsets)     # [Q, K, 12]
+        Eq, _, feat = self.Encoder(taps, phi, l, dt)    # [Q, d], -, [Q, K, 6]
         psi = self.Lift(feat)                       # [Q, 17, F]
 
         if return_attn:

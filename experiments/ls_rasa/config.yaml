@@ -1,0 +1,60 @@
+# LS-RASA model config (RASA v2.5, default). Same as experiments/BT-RASA/config.yaml except
+# type, name, save dir, stencil, step and e2. Values marked guess are starting points to tune.
+
+name: LS-RASA
+type: LS-RASA
+model_save_dir: ./experiments/ls_rasa
+
+refine:
+  n_levels: 3 # M levels: 0 = dx, L1 = 2dx, L2 = 4dx. Context arrays L3-L5 are built from them for the rings
+  tol: 0.05
+  dilation: 1 #w: grow L0 by w coarse cells on each side (then each region also grows by ceil(max Courant number))
+  block_size: 4 # B: round each level's region up to B x B blocks of that level
+
+stencil:      # E7: 33 taps = own-level 3 x 3 + rings of 8 at 2s, 4s, 8s
+  rings: averaged   # averaged (bilinear in the level averaged by 2, 4, 8) | dilated (own-level cells, gate 3)
+
+step:
+  subcycle: false   # true: L1 steps 2 dt, L2 4 dt; one call then covers 4k snapshots (gate 7)
+
+e2:           # per-block check and redo, inference only (model.eval()); on for gate 5
+  enabled: false
+  rel: 0.05         # guess: fail if log rho or log P leaves the old tap range widened by rel * range + abs
+  abs: 0.01         # guess
+  substeps: [2, 4]  # guess: redo with 2 substeps, then 4 if it fails again, then accept and log
+
+embed:
+  N_tap: 6
+  N_query: 4  # Mach (2), level, cfl (cfl uses the call's dt = k * dt)
+
+tap_lift:     # tap features (6) -> N_lift -> F tap tokens psi, then LayerNorm
+  N_lift: 32
+  F: 32
+
+attn:         # folded router (position embedding has 33 taps)
+  d_model: 64
+  N_attn_layers: 2
+  N_heads: 4
+  N_hidden: 128
+
+stencil_heads:  # keyed on psi (F numbers)
+  N_heads: 16
+  d_k: 8
+  r_max: 2.0
+
+execution:
+  chunk_size: 32768   # cells per network pass. Keep a multiple of block_size^2. 33 taps use ~2x the memory of 17 (guess)
+  checkpoint: true
+  block_pad: 64
+
+physics:
+  gamma: 1.4
+  domain:
+    Lx: 1.0
+    Ly: 1.0
+    Nx: 256     # must be divisible by 2^(n_levels - 1) * 8 = 32 for the context arrays
+    Ny: 256
+    dt: 0.0025  # one snapshot; a call at step k uses k * dt
+  scale:
+    rho_inf: 1.0
+    P_inf: 1.0

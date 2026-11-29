@@ -1,0 +1,59 @@
+# LS-RASA and LS-RASA-C training config. Same as experiments/RASA/train_config.yaml except
+# k_max per stage (variable step), loss.inv_k_weight and the pushforward lengths. All values are guesses.
+# A window holds K_max * k_max frames (x 4 with subcycling), so samples need at least that many snapshots + 1.
+
+data:
+  config: ./experiments/ls_rasa_c/dataset_config.yaml   # step_stride must stay 1: k is applied by the train loop
+
+batch:
+  size: 16
+  num_workers: 4
+  epoch_fraction: 0.5
+
+optim:
+  lr: 1.0e-3
+  weight_decay: 1.0e-4
+  warmup_steps: 200
+  lr_min: 1.0e-5
+  grad_clip: 1.0
+
+loss:
+  boundary_weight: 2.0
+  level_weight: [1, 1.5, 2]
+  grad_weight: 0.5
+  inv_k_weight: false     # gate 4: true weights each step's loss by 1/k
+
+# Each batch draws K (pushforward calls) in 1..K_max and k (step in snapshots) in 1..k_max.
+# Validation runs at the stage's k_max. Gate 3 (k = 1 only): set every k_max to 1.
+stage1:
+  K_max: 1
+  k_max: 1
+  lr: 1.0e-4
+  max_epochs: 200
+  patience: 10
+stage2:
+  K_max: 4
+  k_max: 2
+  lr: 2.0e-4
+  max_epochs: 60
+  patience: 10
+stage3:
+  K_max: 4      # 8 in BT-RASA; lowered so a window is 16 frames at k = 4 (64 with subcycling)
+  k_max: 4
+  lr: 2.0e-4
+  max_epochs: 60
+  patience: 10
+
+val:
+  every_epochs: 1
+  rollout_steps: 10   # model calls; needs rollout_steps * k_max (x 4 with subcycling) snapshots per val sample
+
+log:
+  tensorboard_dir: runs/
+  every_steps: 10
+  image_every_epochs: 5
+
+run:
+  seed: 0
+  checkpoint_dir: checkpoints/
+  keep_best: val_loss

@@ -1,23 +1,51 @@
-# Head hypotheses config (eval/head_hypotheses.py), for RASA or RPA. One model step per frame, no rollout.
-model: experiments/rpav1.1/config.yaml       # weights from <model_save_dir>/model.pt, as evaluate.py
-data: experiments/rpav1.1/dataset_config.yaml
-eval: evaluation/configs/eval_config.yaml   # shock.threshold, shock.band and score_res are read from here
-
+# Attention diagnostics config (evaluation/attn_diagnostics.py), for RASA, RPA v1.1, BT-RASA or BT-RASA-base.
+# Conservative models: configs/conservative/attn_diag_c.yaml. One model step per frame, no rollout.
+model: experiments/bt_rasa/config.yaml   # or experiments/<name>/config.yaml (or pass --model). Weights from <model_save_dir>/model.pt
+data: experiments/rasa/dataset_config.yaml
+eval: evaluation/configs/eval_config.yaml   # score_res (importance) and shock.threshold
 split: test
 samples: 3                       # first n samples of the split
 frames: [30, 60, 90]             # start frames per sample (each needs the next frame as truth)
 seed: 0
 
 n_cells: 1000        # query cells sampled per level per frame (cost: one gradient pass per head per level)
-smooth_max: 0.02     # smooth cell: per-cell |grad log rho| and |grad log P| both below this (H1, H3)
-n_per_type: 200      # H2 patterns: shock / smooth cells picked on the top level per frame
-example_heads: null  # H2 patterns: list of head names, e.g. ["router 1 h0", "stencil h12"]; null = most important head + most self-similar important head
+smooth_max: 0.1     # smooth cell: per-cell |grad log rho| and |grad log P| both below this (H1, H3)
+uniform_max: 1.0e-6  # h2_selfsim, h3_terms: also drop smooth cells whose |grad| is below this in every variable (free stream)
+n_per_type: 200      # smooth spots picked on the top level per frame, read at every level (saved as pat_smooth; no figure)
+cloud: true          # h1_direct / h1_transport / h1_pressure_force: draw the cells as a faint grey histogram behind the fit lines
 
 n_boot: 1000         # resamples of the frames for the 90% intervals
 ci: 0.9
-untrained_reference: true   # grey band in h2_level_dependence.png (runs a freshly initialised model)
+untrained_reference: true   # grey bands in h2_selectivity.png (runs a freshly initialised model)
 min_effect:          # smallest effect that gets a role label in h3_roles.md. Starting guesses.
   physics: 0.02      # increase in the relative physics error without the head
-  smoothing: 0.1     # change in smoothing without the head, in units of a first-order upwind scheme's smoothing
+  damping: 0.1       # change in real damping without the head, in upwind units ((|u| + c) dx_l / 4)
+  sound: 0.05        # change in the sound speed ratio without the head (guess; tune)
+data_damping_L0: {sound: 0.11, slow: 0.14}   # h1_damping marker: the data's own damping at L0 (best linear one-step predictor; upwind units). null = no marker
 
 out_dir: results/attn/   # results go to out_dir/<model name>/
+
+knockout_groups:     # h3_roles: heads switched off together, by model name. Entries: head-group names or short head names (S4 = stencil h4, R0.1 = router 0 h1). Groups with unknown names are skipped. Missing model = none
+  BT-RASA:
+    all router heads: [router 0, router 1]
+    all stencil heads: [stencil]
+    S4 + S10 + S13: [S4, S10, S13]   # the smoothing heads [12, 18, 21] of damping_tests.yaml
+  RPA:
+    all router heads: [router 0, router 1]
+    all stencil heads: [stencil]
+  BT-RASA-base:      # no stencil heads: one router layer at a time
+    router 0: [router 0]
+    router 1: [router 1]
+
+h3_lines: false      # h3_terms / h3_derivatives: thin lines joining one term's markers across heads
+term_groups:         # h3_terms / h3_derivatives: stencil heads grouped by the derivative they compute (brackets on the x axis), by model name. Heads in no group go last, without a bracket
+  BT-RASA:
+    ∇·u: [S0, S1, S2, S6, S7, S8]
+    ∇log P′: [S5, S11]
+    ∇log ρ′: [S12]
+    log P′ diff.: [S3, S4, S9, S10, S13]
+    unclear: [S14, S15]
+  RPA:               # provisional (from head_compare clusters); S0 and S7 alone
+    log P′ diff.: [S1, S5, S6, S10, S12, S14, S15]
+    ∇·u: [S3, S4, S9, S11, S13]
+    u, v diff.: [S2, S8]

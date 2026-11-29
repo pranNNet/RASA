@@ -21,13 +21,15 @@ import torch
 
 from preprocess.data import load_config, load_window, sample_path, split_indices
 from evaluation.evaluate import box_average, load_model
-from evaluation.attn_diagnostics import head_off
+from evaluation.attn_diagnostics import head_off   # any model: uses Heads.N_val
 from evaluation.sharpness import crop, sharpness
 
 KEYS = ['peak_vort', 'ke_high']
 
+
 def measure(W, cfg, dx):
     return sharpness(crop(W, cfg['region']), dx, cfg['k_high'])
+
 
 def step(model, W, device):
     '''raw [4, n, n] -> next raw [4, n, n] (None if non-finite or rho, P <= 0)'''
@@ -35,6 +37,7 @@ def step(model, W, device):
     with torch.no_grad():
         Y = (X + model(X))[0].double().cpu().numpy()
     return Y if np.isfinite(Y).all() and (Y[[0, 3]] > 0).all() else None
+
 
 def run_variant(model, truth, cfg, dx, device):
     '''
@@ -65,6 +68,7 @@ def run_variant(model, truth, cfg, dx, device):
                 r.setdefault(f'one_step_{key}', np.full((S, len(F)), np.nan))[s, j] = p[key] / t[key]
     return r
 
+
 def report(label, r, cfg):
     '''Prints pred/true ratios (mean over samples) at print_steps, and one step vs the rollout's average per step.'''
     T = cfg['steps']
@@ -76,6 +80,7 @@ def report(label, r, cfg):
     print('       ' + '  '.join(f"{np.nanmean(r[f'one_step_{key}']):10.4f}" for key in KEYS))
     print(f'rollout average per step: (ratio at step {T})^(1/{T})')
     print('       ' + '  '.join(f"{np.nanmean(r[f'pred_{key}'][:, T] / r[f'true_{key}'][:, T]) ** (1 / T):10.4f}" for key in KEYS))
+
 
 def plot(results, cfg, out):
     T = cfg['steps']
@@ -90,6 +95,7 @@ def plot(results, cfg, out):
     ax[0].legend(), ax[1].legend()
     fig.tight_layout()
     fig.savefig(os.path.join(out, 'damping.png'), dpi=130)
+
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser()
@@ -121,7 +127,7 @@ if __name__ == '__main__':
                 continue
             model.load_state_dict(torch.load(path, map_location=device))
         with ExitStack() as stack:
-            for h in (cfg['smoothing_heads'][name] if v.get('heads_off') else []):
+            for h in (cfg['smoothing_heads'].get(name, []) if v.get('heads_off') else []):
                 stack.enter_context(head_off(model, h))
             r = run_variant(model, truth, cfg, dx, device)
         results[v['label']] = r

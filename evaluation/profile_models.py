@@ -2,7 +2,7 @@
 profile_models.py
 
 Time and peak GPU memory of one model step, for every model in the config, on real frames of the
-first test sample (so masks and query counts are real). Weights are random (seed 0): the cost of a
+first test sample (so masks and query counts are real; frames past its end are dropped). Weights are random (seed 0): the cost of a
 step does not depend on them (E2 redo is the exception; it is off in the configs).
 Every model gets the same execution settings from the config (chunk_size, checkpoint).
 No model uses torch.compile, so everything runs eager.
@@ -22,6 +22,7 @@ import inspect
 import sys
 import time
 
+import h5py
 import torch
 import yaml
 
@@ -135,7 +136,11 @@ if __name__ == '__main__':
     cuda = device == 'cuda'
 
     path = sample_path(data_cfg, split_indices(data_cfg)['test'][0])
-    raw = [load_window(path, f, 0, data_cfg['step_stride'], data_cfg['gamma'])[0] for f in cfg['frames']]
+    with h5py.File(path, 'r') as f:
+        T = len(f['u'])                                  # frames in this sample (samples differ in length)
+    frames = [f for f in cfg['frames'] if f < T]
+    print(f'sample has {T} frames, using frames {frames}')
+    raw = [load_window(path, f, 0, data_cfg['step_stride'], data_cfg['gamma'])[0] for f in frames]
 
     results = {}
     for m in cfg['models']:

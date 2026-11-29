@@ -1,0 +1,35 @@
+# Attention diagnostics config (evaluation/conservative/attn_diagnostics.py), for RPA-C or RFA. Same keys as attn_diag.yaml.
+# One model step per frame, no rollout.
+model: experiments/rpac/config.yaml          # or experiments/RFA/config.yaml (or pass --model). Weights from <model_save_dir>/model.pt
+data: experiments/rasa/dataset_config.yaml
+eval: evaluation/configs/eval_config.yaml # score_res (importance) and shock.threshold (shock cells for H2 patterns)
+split: test
+samples: 3                       # first n samples of the split
+frames: [30, 60, 90]             # start frames per sample (each needs the next frame as truth)
+seed: 0
+
+n_cells: 1000        # cells (and RFA faces) sampled per level per frame. Each gradient needs 4-5 network passes:
+                     # lower this if it is slow
+smooth_max: 0.02     # smooth cell: per-cell |grad log rho| and |grad log P| both below this (H1, H3)
+uniform_max: 1.0e-6  # h2_selfsim: also drop smooth cells whose |grad| is below this in every variable (free stream)
+n_per_type: 200      # smooth spots picked on the top level per frame, read at every level (saved as pat_smooth; no figure)
+cloud: true          # h1_direct / h1_transport / h1_pressure_force: draw the cells as a faint grey histogram behind the fit lines
+
+n_boot: 1000         # resamples of the frames for the 90% intervals
+ci: 0.9
+untrained_reference: true   # grey bands in h2_selectivity.png (runs a freshly initialised model)
+min_effect:          # smallest effect that gets a role label in h3_roles.md. Starting guesses.
+  physics: 0.02      # increase in the relative physics error without the head
+  damping: 0.1       # change in real damping without the head, in upwind units ((|u| + c) dx_l / 4)
+  sound: 0.05        # change in the sound speed ratio without the head (guess; tune)
+data_damping_L0: {sound: 0.11, slow: 0.14}   # h1_damping marker: the data's own damping at L0 (upwind units). null = no marker
+
+out_dir: results/attn/   # results go to out_dir/<model name>/
+
+knockout_groups:     # h3_roles: heads switched off together, by model name (as ../attn_diag.yaml). Missing model = none
+  RPAC:
+    all router heads: [router 0, router 1]
+    all stencil heads: [stencil]
+  RFA:
+    all router heads: [router 0, router 1]
+    all stencil heads: [stencil]
