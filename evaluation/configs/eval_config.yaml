@@ -21,4 +21,4 @@ models:             # by family; pick families with --families (default: all). C
     - {label: BT-RASA-base, config: experiments/bt_rasa_base/config.yaml}
   cons_rasa:        # conservative: also scores shock_dist, budget_err, floor
     - {label: RPA-C, config: experiments/rpac/config.yaml}
-    # - {label: RFA, config: experiments/rfa/config.yaml}
+    - {label: RFA, config: experiments/rfa/config.yaml}

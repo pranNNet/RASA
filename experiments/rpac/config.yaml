@@ -1,4 +1,5 @@
 # RPA-C model config: same as experiments/RASA/config.yaml (RPA) except name/type, stencil_heads.N_out and the flux section
+# Update after the stability investigation: learned anchor, no Rusanov. The trained v1 model is config_rusanov.yaml.
 
 name: RPAC
 type: RPAC
@@ -21,13 +22,18 @@ attn:
   N_heads: 4
   N_hidden: 128
 
+
 stencil_heads:  # replaces decoder
   N_heads: 16
   d_k: 8
   r_max: 2.0
   N_out: 16   # sends: 4 directions (E, W, N, S) x 4 conserved variables
 
+
 flux:   # conservative update (shared with RFA)
+  anchor: learned    # learned: the network learns the whole flux (absolute part on Mach + stencil-head differences).
+                     # rusanov: v1, Rusanov + learned correction (unstable at our L0 Courant, see config_rusanov.yaml)
+  abs_hidden: 64     # width of the absolute-part MLP (Mach -> 16 sends). Starting guess
   fill: minmod       # coarse-to-fine fill: minmod (limited) or bilinear (RASA/RPA upsample)
   rho_min: 1.0e-6    # floor on rho' (model units). Starting guess
   p_min: 1.0e-6      # floor on P' (model units). Starting guess

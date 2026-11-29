@@ -16,17 +16,24 @@ from model.refinement import refinement_masks
 from model.flux.rusanov import flux
 from model.flux.positivity import floor_to_model
 
-def with_edges(Fx_int, Fy_int, X, gamma):
+
+def with_edges(Fx_int, Fy_int, X, gamma, edges=None):
     '''
     interior faces Fx_int [B, 4, n-1, n], Fy_int [B, 4, n, n-1], level X [B, 4, n, n] model variables
-    -> Fx, Fy with domain-edge faces added: outflow, so the edge cell's physical flux, no correction
+    -> Fx, Fy with domain-edge faces added.
+    edges None: outflow, so the edge cell's physical flux, no correction (RPA-C with the Rusanov anchor, RFA).
+    edges (x_lo [B, 4, 1, n], x_hi, y_lo [B, 4, n, 1], y_hi): edge faces from the model (RPA-C, learned anchor).
     '''
+    if edges is not None:
+        x_lo, x_hi, y_lo, y_hi = edges
+        return torch.cat([x_lo, Fx_int, x_hi], dim=2), torch.cat([y_lo, Fy_int, y_hi], dim=3)
     R = X.permute(0, 2, 3, 1)
     fx = flux(R, 0, gamma).permute(0, 3, 1, 2)
     fy = flux(R, 1, gamma).permute(0, 3, 1, 2)
     Fx = torch.cat([fx[:, :, :1], Fx_int, fx[:, :, -1:]], dim=2)
     Fy = torch.cat([fy[..., :1], Fy_int, fy[..., -1:]], dim=3)
     return Fx, Fy
+
 
 def reflux(Fx, Fy, Fx_fine, Fy_fine, cov):
     '''
@@ -44,6 +51,7 @@ def reflux(Fx, Fy, Fx_fine, Fy_fine, cov):
     my = (cy[..., :-1] + cy[..., 1:]) > 0
     return torch.where(mx[:, None], Rx, Fx), torch.where(my[:, None], Ry, Fy)
 
+
 def update_cells(X, Fx, Fy, M, k, gamma, rho_min, p_min):
     '''
     X [B, 4, n, n] model variables, faces Fx, Fy, M [B, n, n] bool, k = a_inf dt / s
@@ -57,6 +65,7 @@ def update_cells(X, Fx, Fy, M, k, gamma, rho_min, p_min):
     x_new, n = floor_to_model(U, gamma, rho_min, p_min)
     return x_new, (b, i, j), n
 
+
 def edge_change(Fx, Fy, M, k):
     '''
     Change in a level's total conserved values from the domain-edge faces of its M cells (evaluation).
@@ -67,13 +76,14 @@ def edge_change(Fx, Fy, M, k):
         + (Fy[..., -1] * m[..., -1] - Fy[..., 0] * m[..., 0]).sum(-1)
     return -k * out
 
+
 def conservative_forward(model, X0_raw, level_faces, return_levels=False, return_attn=False):
     '''
     Same inputs and outputs as RASA.forward, plus out['floor'] = floored cells per level and
     out['edge'] [B, 4] = change of the mean (over L0 cells) scaled conserved values that came through
     the domain edges this step (for the conservation check in evaluation).
-    level_faces(X, M, cov, l, return_attn) -> interior Fx_int, Fy_int, attention list
-      (cov [B, n, n] = cells of level l covered by finer levels)
+    level_faces(X, M, cov, l, return_attn) -> interior Fx_int, Fy_int, attention list[, edge faces]
+      (cov [B, n, n] = cells of level l covered by finer levels; edge faces as with_edges, left out = physical)
     '''
     cfg, gamma = model.cfg, model.gamma
     dom, fcfg = cfg['physics']['domain'], cfg['flux']
@@ -90,8 +100,8 @@ def conservative_forward(model, X0_raw, level_faces, return_levels=False, return
         if l > 0:
             cov = pool_mask(Ms[l - 1] | cov)       # level-l cells under any finer level
 
-        Fx_int, Fy_int, W = level_faces(X, M, cov, l, return_attn)
-        Fx, Fy = with_edges(Fx_int, Fy_int, X, gamma)
+        Fx_int, Fy_int, W, *edges = level_faces(X, M, cov, l, return_attn)
+        Fx, Fy = with_edges(Fx_int, Fy_int, X, gamma, edges[0] if edges else None)
         if l > 0:
             Fx, Fy = reflux(Fx, Fy, Fx_f, Fy_f, cov)
         Fx_f, Fy_f = Fx, Fy
