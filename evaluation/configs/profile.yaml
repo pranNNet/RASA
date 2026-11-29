@@ -1,5 +1,5 @@
 # Profiling config: time and peak GPU memory of one step per model (evaluation/profile_models.py)
-data: experiments/RASA/dataset_config.yaml
+data: experiments/rasa/dataset_config.yaml
 frames: [0, 50, 100, 150]   # frames of the first test sample, stacked as one batch (real masks). Guess: spread over the rollout
 n_warm: 3
 n_rep: 10

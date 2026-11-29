@@ -1,6 +1,6 @@
 # Evaluation config for every model family (evaluation/evaluate.py, plot_eval.py). Weights come from <model_save_dir>/model.pt of each model config.
 
-data: experiments/RASA/dataset_config.yaml   # sample_dir, split, gamma, step_stride (truth is read at full res)
+data: experiments/rasa/dataset_config.yaml   # sample_dir, split, gamma, step_stride (truth is read at full res)
 split: test
 steps: 120          # rollout steps from frame 0
 score_res: 128      # prediction and truth are box-averaged to this before scoring
@@ -21,4 +21,4 @@ models:             # by family; pick families with --families (default: all). C
     - {label: BT-RASA-base, config: experiments/bt_rasa_base/config.yaml}
   cons_rasa:        # conservative: also scores shock_dist, budget_err, floor
     - {label: RPA-C, config: experiments/rpac/config.yaml}
-    - {label: RFA, config: experiments/rfa/config.yaml}
+    # - {label: RFA, config: experiments/rfa/config.yaml}
