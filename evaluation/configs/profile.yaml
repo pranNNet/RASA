@@ -23,7 +23,7 @@ parts:
   reflux: [reflux]
 
 models:
-  # - {label: RASA, config: experiments/rasa/config.yaml}
+  - {label: RASA, config: experiments/rasa/config.yaml}
   - {label: RPA, config: experiments/rpa/config.yaml}
   - {label: RPAC, config: experiments/rpac/config.yaml}
   - {label: RFA, config: experiments/rfa/config.yaml}

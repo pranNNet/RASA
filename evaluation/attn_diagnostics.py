@@ -19,6 +19,10 @@ H1  Is the model learning physics or numerics?
     h1_damping.png         real damping of sound and slow waves per level (Euler: 0), from the stencil's wave matrix
     h1_sound_speed.png     model sound speed / Euler's per level (Euler: 1)
     h1_dispersion.png      dispersion per level vs first-order upwind and Euler (about 0)
+    h1_linear_check.png    how well the linear view (J) predicts the model's actual change, per level, smooth vs shock
+                           cells, for the cell's real one-step change scaled by each factor (config: linear_check)
+    h1_pulse.png / .md     pressure bump in still gas stepped with the stencil J vs exact Euler, per level:
+                           ring in the right place = sound, lower and wider ring = damping (config: pulse)
     h1_direct.png          predicted vs true one-step change per level, all query cells
     h1_direct_slopes.png   the per-level best-fit slopes of h1_direct (1 = right amount)
 H2  Is the update self-similar across levels?
@@ -26,12 +30,14 @@ H2  Is the update self-similar across levels?
     h2_selectivity.png     how much each head picks specific taps vs how much it changes with level
     h2_selfsim.png / .md   the same taps told every level: is 2^level x (J - I) the same operator? (transport part)
 H3  What role does each head play? (a head can do physics, numerics, both or neither)
-    h3_roles.png  per head and per head group (knockout): physics error increase vs real damping it adds
-    h3_roles.md   the same as a table with 90% intervals and a role label
+    h3_roles.png  per head group switched off together (config knockout_groups): physics error increase and real damping it adds
+    h3_roles.md   per head and per group, as a table with 90% intervals and a role label
     Models with stencil heads (RPA, BT-RASA), L0, smooth cells minus uniform ones (head_terms.py):
     h3_terms.png                  % of each stencil head going to each Euler term (exact per-head split of the stencil)
     h3_derivatives.png            % of each stencil head's input weight on each derivative
     h3_terms_vs_derivatives.png   per head: top % in h3_terms vs top % in h3_derivatives
+    h3_shock_vs_smooth.png  one smooth and one shock cell at L0: log P' on the taps and their weight on new log P'
+    h3_shock_lean.md   L0, smooth vs shock cells: does the stencil lean to one side of the pressure gradient? (lean)
 
 Run from rasa/:  python -m evaluation.attn_diagnostics --config evaluation/configs/attn_diag.yaml [--model experiments/BT-RASA/config.yaml]
 '''
@@ -96,6 +102,17 @@ def tap_grad(taps, c):
     gx = (t[:, IDX[(1, 0)]] - t[:, IDX[(-1, 0)]]) / 2
     gy = (t[:, IDX[(0, 1)]] - t[:, IDX[(0, -1)]]) / 2
     return torch.hypot(gx, gy)
+
+def lean(J, taps):
+    '''J [Q, 4, 17, 4], taps [Q, 17, 4] -> [Q]: (weight on high-pressure side - weight on low-pressure side) / total.
+    Weight = |effective stencil| log P' -> new log P'; side = sign of tap offset . grad log P'.
+    0 = takes evenly from both sides, +-1 = uses one side only. Taps on the line through the centre are left out.'''
+    t = taps[..., 3]
+    g = torch.stack([t[:, IDX[(1, 0)]] - t[:, IDX[(-1, 0)]], t[:, IDX[(0, 1)]] - t[:, IDX[(0, -1)]]], 1)  # [Q, 2]
+    side = torch.sign(g @ OFFSETS.to(g).T)                              # [Q, 17]
+    w = J[:, 3, :, 3].abs()
+    hi, lo = (w * (side > 0)).sum(1), (w * (side < 0)).sum(1)
+    return (hi - lo) / (hi + lo + 1e-12)
 
 def levels_and_masks(model, X):
     '''raw X [1, 4, N, N] -> model-variable levels Xs and the model's own query masks Ms'''
@@ -226,6 +243,20 @@ def effective_stencil(model, taps, l):
         J = [torch.autograd.grad(x[:, a].sum(), t, retain_graph=a < 3)[0] for a in range(4)]
     return torch.stack(J, 1)
 
+def linear_error(model, taps, delta, l, scales):
+    '''taps, delta [Q, 17, 4] -> [Q, S]: |f(x + s delta) - f(x) - J s delta| / |f(x + s delta) - f(x)| per scale s
+    (f = the model's new cell value, norm over the 4 model variables). 0 = the linear view is exact; NaN = no change'''
+    J = effective_stencil(model, taps, l)                              # [Q, 4, 17, 4]
+    with torch.no_grad():
+        x0 = model.local_update(taps, l)[0]
+        out = []
+        for s in scales:
+            d = s * delta
+            dx = model.local_update(taps + d, l)[0] - x0
+            e = (dx - torch.einsum('qakb,qkb->qa', J, d)).norm(dim=1) / dx.norm(dim=1)
+            out.append(torch.where(dx.norm(dim=1) > 1e-10, e, torch.full_like(e, float('nan'))))
+    return torch.stack(out, 1)
+
 KAPPA = [np.pi / 8, np.pi / 4]       # wave analysis: wavenumber x dx_l (16 and 8 cells per wavelength)
 N_ANGLES = 8                         # wave directions over 180 degrees
 PERMS = np.array(list(permutations(range(4))))                           # [24, 4]
@@ -259,6 +290,50 @@ def wave_numbers(J, xc, dxl, dt, a_inf, offsets):
                 sr = sr + (np.angle(lm[:, 2:]) / np.angle(ex[:, 2:])).mean(1)
             ns, nl, n = ns + nu[:, 2:].mean(1), nl + nu[:, :2].mean(1), n + 1
     return ns / n, nl / n, sr / n
+
+# ------------------------------------------------ pressure pulse ------------------------------------------------
+def pulse(n, amp, width):
+    '''-> log P' bump [n, n]: Gaussian of height amp and width (cells), centred on cell (n//2, n//2)'''
+    i = np.arange(n) - n // 2
+    return amp * np.exp(-(i[:, None] ** 2 + i[None, :] ** 2) / (2 * width ** 2))
+
+def euler_exact(p0, t, c, dx):
+    '''exact linearised Euler, still gas, starting at rest (periodic): log P' [n, n] after time t.
+    Every Fourier mode is a standing sound wave, p(t) = p0 cos(c |k| t), which turns the bump into an outgoing ring.'''
+    k = 2 * np.pi * np.fft.fftfreq(p0.shape[0], dx)
+    K = np.hypot(k[:, None], k[None, :])
+    return np.fft.ifft2(np.fft.fft2(p0) * np.cos(c * K * t)).real
+
+def stencil_step(J, X):
+    '''J [4, 17, 4] (d new[a] / d tap[k, b]), X [4, n, n] change from the still state (model vars) -> next X (periodic)'''
+    taps = np.stack([np.roll(X, (-di, -dj), (1, 2)) for di, dj in OFFSETS.tolist()], 1)  # [4, 17, n, n]: tap reads X[i+di, j+dj]
+    return np.einsum('akb,bkij->aij', J, taps)
+
+def ring(cut):
+    '''right half of a centre line cut -> (radius in cells, height) of its highest point'''
+    i = int(np.argmax(cut))
+    return i, cut[i]
+
+def pulse_test(model, pc):
+    '''still gas (rho_inf, P_inf) + isentropic log P' bump (log rho' = log P' / gamma). Per level: J at the still state
+    (effective_stencil), stepped on that level's grid, vs exact Euler. pc: config pulse (amp, width in finest cells, steps)
+    The still state gets a tiny flow (u' = 1e-3): at exactly u = 0 the encoder's |u| has no gradient (NaN).
+    -> {pulse_steps, pulse_euler_L{l} / pulse_model_L{l} [n_l, n_l] log P' after the last step}'''
+    n, dx, dt = model.cfg['physics']['domain']['Nx'], model.Encoder.dx, model.Encoder.dt
+    still = torch.zeros(1, 17, 4, device=next(model.parameters()).device)   # model vars of rho_inf, P_inf
+    still[..., 1] = 1e-3
+    r = {'pulse_steps': np.array(pc['steps'])}
+    for l in range(model.cfg['refine']['n_levels']):
+        J = effective_stencil(model, still, l)[0].double().cpu().numpy()     # [4, 17, 4]
+        assert np.isfinite(J).all(), f'pulse: stencil at L{l} is not finite'
+        nl = n // 2 ** l
+        p0 = pulse(nl, pc['amp'], pc['width'] / 2 ** l)                     # same physical bump on every level
+        X = np.stack([p0 / model.gamma, 0 * p0, 0 * p0, p0])
+        for _ in range(pc['steps']):
+            X = stencil_step(J, X)
+        r[f'pulse_euler_L{l}'] = euler_exact(p0, pc['steps'] * dt, model.a_inf, dx * 2 ** l)
+        r[f'pulse_model_L{l}'] = X[3]
+    return r
 
 def stencil_numbers(J, taps, l, model, offsets=None, center=CENTER, dx=None, dt=None):
     '''J [Q, 4, n, 4], taps [Q, n, 4] at level l -> dict of per-cell numpy arrays [Q], physical units.
@@ -424,9 +499,16 @@ def run(model, frames, cfg, ev, full=True, ko_groups=None):
     split = full and ht.has_stencil_heads(model)                       # H3 terms: models with stencil heads, L0
     h3_terms, h3_maps, h3_n = 0, 0, 0
     sc_num, sc_den = np.zeros((L, L, 2, 4)), np.zeros((L, L, 2, 4))   # [from level, run as, smooth|shock, var]
+    leans = {'smooth': [], 'shock': []}                                # L0 lean per cell
+    ex = {}                                                            # L0 example cells: 'smooth', 'shock'
 
+    lc = cfg.get('linear_check') if full else None
+    lin = {'err': [], 'level': [], 'type': []}                        # linear check per cell; type 0 smooth, 1 shock, 2 other
     for fi, (n, f, X, true_next) in enumerate(frames):
         Xs, Ms = levels_and_masks(model, X)
+        if lc:                                                         # next true frame, same levels (as the cells' delta)
+            Xn = torch.from_numpy(box_average(true_next, X.shape[-1], g).astype(np.float32))[None].to(X.device)
+            Xns = build_levels(model.to_model_vars(Xn), L, g)
         ld, ld_n, sel, sel_n, on, off = np.zeros(K), 0, np.zeros(K), 0, [], [[] for _ in range(K)]
         off_g = [[] for _ in ko_groups]
         for l in range(L):
@@ -435,6 +517,13 @@ def run(model, frames, cfg, ev, full=True, ko_groups=None):
                 continue
             pick = rng.choice(len(taps), min(cfg['n_cells'], len(taps)), replace=False)
             taps = taps[torch.as_tensor(pick, device=taps.device)]
+            if lc:                                                     # delta = the same cells' taps one true step later - now
+                delta = gather_stencil(Xns[l], Ms[l])[0][torch.as_tensor(pick, device=taps.device)] - taps
+                lin['err'].append(linear_error(model, taps, delta, l, lc['scales']).cpu().numpy())
+                smooth_ = (tap_grad(taps, 0) < cfg['smooth_max']) & (tap_grad(taps, 3) < cfg['smooth_max'])
+                shock_ = tap_grad(taps, 3) > ev['shock']['threshold']
+                lin['type'].append(torch.where(smooth_, 0, torch.where(shock_, 1, 2)).cpu().numpy())
+                lin['level'].append(np.full(len(taps), l))
 
             # H2: attention change when the cell is told another level
             A = run_level(model, taps, l)[1]
@@ -452,6 +541,22 @@ def run(model, frames, cfg, ev, full=True, ko_groups=None):
             n_, d_ = scaling_sums(model, taps, l, L, [sm, tap_grad(taps, 3) > ev['shock']['threshold']])
             sc_num[l] += n_
             sc_den[l] += d_
+
+            # shock selection test, L0: lean of smooth (not uniform) and shock cells
+            if l == 0:
+                gP = tap_grad(taps, 3)
+                sm0 = (tap_grad(taps, 0) < cfg['smooth_max']) & (gP < cfg['smooth_max']) & (gP > cfg.get('uniform_max', 1e-6))
+                for name, m in [('smooth', sm0), ('shock', gP > ev['shock']['threshold'])]:
+                    if m.any():
+                        leans[name].append(lean(effective_stencil(model, taps[m], 0), taps[m]).cpu().numpy())
+                # example cells (first frame that has them): the smooth cell with the smallest |grad log P'| and the
+                # shock cell with the largest; their log P' taps and effective stencil log P' -> new log P' minus identity
+                for name, m, pick_ in [('smooth', sm0, torch.argmin), ('shock', gP > ev['shock']['threshold'], torch.argmax)]:
+                    if name not in ex and m.any():
+                        q = m.nonzero()[:, 0][pick_(gP[m])]
+                        Jq = effective_stencil(model, taps[q:q + 1], 0)[0, 3, :, 3].cpu().numpy()
+                        Jq[CENTER] -= 1
+                        ex[name] = (taps[q, :, 3].cpu().numpy(), Jq)
 
             # H1 / H3: effective stencil of smooth cells, with all heads and with each head off
             sm = (tap_grad(taps, 0) < cfg['smooth_max']) & (tap_grad(taps, 3) < cfg['smooth_max'])
@@ -549,10 +654,20 @@ def run(model, frames, cfg, ev, full=True, ko_groups=None):
         for t, v in pat.items():
             r[f'pat_{t}'] = np.concatenate(v) if v else np.zeros((0, L, K, 17))
         r.update(selfsim_result(ss, OFFSETS))
+        for name, v in leans.items():
+            r[f'lean_{name}'] = np.concatenate(v) if v else np.zeros(0)  # [cells]
+        if len(ex) == 2:
+            r['ex_logP'] = np.stack([ex[k][0] for k in ('smooth', 'shock')])   # [smooth|shock, 17] log P' on the taps
+            r['ex_J'] = np.stack([ex[k][1] for k in ('smooth', 'shock')])      # [smooth|shock, 17] J - I, log P' -> log P'
         if h3_n:
             r['h3_terms'] = h3_terms / h3_n                             # [readers, 6] mean term value per reader, L0
             r['h3_maps'] = h3_maps / h3_n                               # [stencil heads, 4, 12] mean r l^T, flow frame
             r['h3_n_router'] = np.array(ht.n_router(model))
+    if lc and lin['err']:
+        r.update({f'lin_{k}': np.concatenate(v) for k, v in lin.items()})
+        r['lin_scales'] = np.array(lc['scales'])
+    if full and cfg.get('pulse'):
+        r.update(pulse_test(model, cfg['pulse']))
     return r
 
 # ------------------------------------------------ figures ------------------------------------------------
@@ -623,11 +738,11 @@ def _per_level(ax, v, ref, level, s, L, ylabel, zero='Euler (about 0)', base=Non
     ax.legend()
 
 def _selfsim_figure(mean, o, L, path):
-    '''mean [told, pair, n] at offsets o [n, 2] -> rows = told L0 .. L(L-1), then told L(L-1) - told L0;
+    '''mean [told, pair, n] at offsets o [n, 2] -> rows = told L0 .. L(L-1);
     columns = SELFSIM_PAIRS. Grid squares that are not taps stay blank.'''
     R = int(np.abs(o).max())
-    rows = [mean[l2] for l2 in range(L)] + [mean[L - 1] - mean[0]]
-    labels = [f'told L{l2}' for l2 in range(L)] + [f'L{L - 1} − L0']
+    rows = [mean[l2] for l2 in range(L)]
+    labels = [f'told L{l2}' for l2 in range(L)]
     fig, axes = plt.subplots(len(rows), 3, figsize=(6.6, 1.75 * len(rows) + 0.9), squeeze=False, layout='constrained')
     for p, name in enumerate(SELFSIM_PAIRS):
         v = max(np.abs(mean[:, p]).max(), 1e-12)
@@ -644,6 +759,30 @@ def _selfsim_figure(mean, o, L, path):
                 ax.set_ylabel(labels[i])
         fig.colorbar(im, ax=axes[:, p].tolist(), location='bottom', shrink=0.9, aspect=12, label='2^level × weight')
     fig.suptitle('Is the update the same operator at every level?\n(transport part, flow along +x)')
+    fig.savefig(path, dpi=150, bbox_inches='tight')
+    plt.close(fig)
+
+def _example_figure(r, path):
+    '''One smooth and one shock cell at L0: log P' on the 17 taps, and how much each tap's log P' moves the cell's
+    new log P' (effective stencil minus identity, all heads together). One colour scale per column.'''
+    o = np.asarray(OFFSETS.tolist())
+    w = np.abs(r['ex_J']).max()
+    cols = [(r['ex_logP'], 'coolwarm', r['ex_logP'].min(), r['ex_logP'].max()), (r['ex_J'], 'RdBu_r', -w, w)]
+    fig, axes = plt.subplots(2, 2, figsize=(4.6, 5.0), layout='constrained')
+    for j, (v, cmap, lo, hi) in enumerate(cols):
+        for i, lab in enumerate(['smooth flow', 'shock']):
+            img = np.full((5, 5), np.nan)
+            img[o[:, 0] + 2, o[:, 1] + 2] = v[i]
+            ax = axes[i, j]
+            im = ax.imshow(img.T, origin='lower', cmap=cmap, vmin=lo, vmax=hi)
+            ax.plot(2, 2, 'k+', ms=6)
+            ax.set_xticks([])
+            ax.set_yticks([])
+            if j == 0:
+                ax.set_ylabel(lab)
+        axes[0, j].set_title(['pressure (log P′)', 'weight on new log P′'][j])
+        fig.colorbar(im, ax=axes[:, j].tolist(), location='bottom', shrink=0.9, aspect=12)
+    fig.suptitle('Which taps does the update use?')
     fig.savefig(path, dpi=150, bbox_inches='tight')
     plt.close(fig)
 
@@ -680,12 +819,36 @@ def _per_head(P, pos, labels, title, ylabel, even, path, order, groups, lines):
     fig.savefig(path, dpi=200)
     plt.close(fig)
 
-def make_figures(r, out, cfg, ref=None, term_groups=None):
+def _pulse_figure(r, L, out):
+    '''h1_pulse.png: one cut through the centre of the ring after the last step, exact Euler vs the model at each level;
+    h1_pulse.md: ring radius and peak height, model vs Euler'''
+    fig, ax = plt.subplots(figsize=(6, 4))
+    lines = ['| level | ring radius (finest cells), model / Euler | peak height, model / Euler |', '|---|---|---|']
+    for l in range(L):
+        eu, mo = r[f'pulse_euler_L{l}'], r[f'pulse_model_L{l}']
+        n = eu.shape[0]
+        x = np.arange(n - n // 2) * 2 ** l
+        ce, cm = eu[n // 2:, n // 2], mo[n // 2:, n // 2]
+        if l == 0:
+            ax.plot(x, ce, 'k--', label='exact Euler (no damping)')
+        ax.plot(x, cm, '-', color=f'C{l}', label=f'model, L{l}')
+        (rm, hm), (re, he) = ring(cm), ring(ce)
+        lines.append(f'| L{l} | {rm * 2 ** l} / {re * 2 ** l} | {hm / he:.2f} |')
+    ax.axhline(0, color='grey', lw=0.5)
+    ax.set(xlabel='distance from the centre (finest cells)', ylabel='pressure change (log P)')
+    ax.legend()
+    fig.suptitle(f'A pressure pulse after {int(r["pulse_steps"])} steps\n'
+                 'Ring in the right place = sound. Lower, wider ring = damping.')
+    _save(fig, out, 'h1_pulse.png')
+    with open(os.path.join(out, 'h1_pulse.md'), 'w') as fh:
+        fh.write('\n'.join(lines) + '\n')
+
+def make_figures(r, out, cfg, term_groups=None):
     '''term_groups: {label: short head names (S0, ...)} for the h3_terms brackets (config term_groups[model name])'''
     with plt.rc_context(STYLE):
-        _make_figures(r, out, cfg, ref, term_groups)
+        _make_figures(r, out, cfg, term_groups)
 
-def _make_figures(r, out, cfg, ref=None, term_groups=None):
+def _make_figures(r, out, cfg, term_groups=None):
     os.makedirs(out, exist_ok=True)
     rng = np.random.default_rng(cfg['seed'])
     names = r['head_names']
@@ -843,10 +1006,6 @@ def _make_figures(r, out, cfg, ref=None, term_groups=None):
 
     sl, ld = np.nanmean(r['pf_selectivity'], 0), np.nanmean(r['pf_level_dependence'], 0)
     fig, ax = plt.subplots(figsize=(5.6, 4.4))
-    if ref is not None:
-        ax.axhspan(*np.nanpercentile(np.nanmean(ref['pf_level_dependence'], 0), [5, 95]), color='grey', alpha=0.2,
-                   label='untrained heads (5-95%)')
-        ax.axvspan(*np.nanpercentile(np.nanmean(ref['pf_selectivity'], 0), [5, 95]), color='grey', alpha=0.2)
     for g, gname in enumerate(r['group_names']):
         k = r['head_group'] == g
         ax.scatter(sl[k], ld[k], color=f'C{g}', label=gname, ec='k', lw=0.4, s=40, zorder=3)
@@ -890,44 +1049,20 @@ def _make_figures(r, out, cfg, ref=None, term_groups=None):
         roles = [role(px[k], plo[k], sy[k], slo[k], shi[k], cs[k], clo[k], chi[k]) for k in range(len(names))]
         order = np.argsort(-np.nan_to_num(im, nan=-np.inf))
 
-        # left: all heads (and head groups); right: zoom on the crowded middle. Short labels only on heads with a role
-        size = 15 + 300 * np.clip(im, 0, None) / max(np.nanmax(im), 1e-12)
-        far = np.zeros(len(names), bool)
-        for v in (px, sy):                                              # the heads that set the full view's range
-            a = np.abs(v - np.nanmedian(v))
-            far |= a > 4 * max(np.nanpercentile(a, 75), 1e-12)
-        fig, axs = plt.subplots(1, 2, figsize=(10, 4.6))
-        for j, ax in enumerate(axs):
-            ax.axhline(0, color='grey', lw=0.8)
-            ax.axvline(0, color='grey', lw=0.8)
-            for g, gname in enumerate(r['group_names']):
-                k = r['head_group'] == g
-                ax.errorbar(px[k], sy[k], xerr=[px[k] - plo[k], phi[k] - px[k]],
-                            yerr=[sy[k] - slo[k], shi[k] - sy[k]], fmt='none', ecolor=f'C{g}', alpha=0.35)
-                ax.scatter(px[k], sy[k], s=size[k], color=f'C{g}', label=gname, ec='k', lw=0.4, zorder=3)
-            show = far if j == 0 else ~far
-            for k in np.flatnonzero(show & (np.array(roles) != 'unclear')):
-                ax.annotate(short[k], (px[k], sy[k]), fontsize=7, xytext=(5, 4), textcoords='offset points')
-            if G is not None and j == 0:
-                gx, gy = G['physics'][0], G['damping'][0]
-                ax.scatter(gx, gy, s=90, marker='D', facecolor='none', ec='k', lw=1.3, zorder=4,
-                           label='heads switched off together')
-                for q, lab in enumerate(r['ko_labels']):
-                    ax.annotate(str(lab), (gx[q], gy[q]), fontsize=7, xytext=(8, 3), textcoords='offset points')
-            ax.set_xlabel('increase in physics error\nwhen the head is removed')
-        if (~far).any():
-            pad = lambda a: 0.15 * (a.max() - a.min()) + 1e-6
-            x, y = px[~far], sy[~far]
-            axs[1].set_xlim(x.min() - pad(x), x.max() + pad(x))
-            axs[1].set_ylim(y.min() - pad(y), y.max() + pad(y))
-            (x0, x1), (y0, y1) = axs[1].get_xlim(), axs[1].get_ylim()
-            axs[0].add_patch(plt.Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, ec='k', ls='--', lw=0.8))
-        axs[0].set_title('all heads')
-        axs[1].set_title('zoom on the middle')
-        axs[0].set_ylabel('real damping the head adds\n(upwind units; < 0 = waves grow)')
-        axs[0].legend(loc='lower left')
-        fig.suptitle('What does each head do?')
-        _save(fig, out, 'h3_roles.png')
+        # head groups switched off together (config knockout_groups): what breaks, and how damping changes
+        if G is not None:
+            labs, y = [str(x) for x in r['ko_labels']], np.arange(len(r['ko_labels']))
+            fig, axs = plt.subplots(1, 2, figsize=(8, 0.6 * len(labs) + 1.6), sharey=True)
+            for ax, k, xl in [(axs[0], 'physics', 'increase in physics error\nwhen switched off'),
+                              (axs[1], 'damping', 'real damping the heads add\n(upwind units; < 0 = more damping without them)')]:
+                m, lo, hi = G[k]
+                ax.barh(y, m, xerr=[m - lo, hi - m], color='0.6', capsize=3)
+                ax.axvline(0, color='k', lw=0.8)
+                ax.set_xlabel(xl)
+            axs[0].set_yticks(y, labs)
+            axs[0].invert_yaxis()
+            fig.suptitle('What breaks when a group of heads is switched off?')
+            _save(fig, out, 'h3_roles.png')
 
         lines = ['# H3: head roles', '',
                  'physics: transport speed + pressure coefficient + sound speed get worse without the head (interval '
@@ -954,6 +1089,41 @@ def _make_figures(r, out, cfg, ref=None, term_groups=None):
         with open(os.path.join(out, 'h3_roles.md'), 'w') as fh:
             fh.write('\n'.join(lines) + '\n')
 
+    if 'lin_err' in r:                                                  # h1_linear_check.png
+        sc_ = r['lin_scales']
+        fig, ax = plt.subplots(figsize=(4.8, 4))
+        for l in range(L):
+            for t, ls, name in [(0, '-', 'smooth'), (1, '--', 'shock')]:
+                m = (r['lin_level'] == l) & (r['lin_type'] == t)
+                if m.any():
+                    ax.plot(sc_, 100 * np.nanmedian(r['lin_err'][m], 0), f'o{ls}', color=f'C{l}',
+                            label=f'L{l}, {name} ({m.sum()} cells)')
+        ax.set_xscale('log', base=2)
+        ax.set_xticks(sc_, [f'{s:g}x' for s in sc_])
+        ax.minorticks_off()
+        ax.set_ylim(bottom=0)
+        ax.set(xlabel="size of the nudge\n(1x = the cell's real one-step change)",
+               ylabel='linear view error (%, median)\n|actual change − J·δ| / |actual change|')
+        ax.legend()
+        fig.suptitle('How well does the linear view (J)\npredict the model\'s actual change?')
+        _save(fig, out, 'h1_linear_check.png')
+
+    if 'pulse_steps' in r:
+        _pulse_figure(r, L, out)
+
+    if 'ex_J' in r:
+        _example_figure(r, os.path.join(out, 'h3_shock_vs_smooth.png'))
+
+    if 'lean_shock' in r:
+        lines = ['| L0 cells | cells | median lean | median abs lean | share abs lean > 0.5 |', '|---|---|---|---|---|']
+        for name in ['smooth', 'shock']:
+            v = r[f'lean_{name}']
+            if len(v):
+                lines.append(f'| {name} | {len(v)} | {np.median(v):.2f} | {np.median(np.abs(v)):.2f} | '
+                             f'{np.mean(np.abs(v) > 0.5):.2f} |')
+        with open(os.path.join(out, 'h3_shock_lean.md'), 'w') as fh:
+            fh.write('\n'.join(lines) + '\n')
+
     if 'h3_terms' in r:                                                 # models with stencil heads, L0
         nR, M = int(r['h3_n_router']), r['h3_maps']
         nS = len(M)
@@ -969,8 +1139,17 @@ def _make_figures(r, out, cfg, ref=None, term_groups=None):
         groups += [('', rest)] if rest else []
         order = [h for _, hs in groups for h in hs]
         lines_on = cfg.get('h3_lines', False)
+        # h3_terms brackets: heads grouped by the Euler term family they contribute to most, relative to an even
+        # spread over the 6 terms (> 1.5x even, a guess; else 'mixed')
+        fams = [('advection', [0, 1, 2]), ('pressure force', [3]), ('compression\n(∇·u)', [4, 5])]
+        ratio = np.nan_to_num(np.stack([P1[:, idx].sum(1) / (100 * len(idx) / 6) for _, idx in fams], 1))
+        best, mixed = ratio.argmax(1), ratio.max(1) < 1.5
+        tgroups = [(lab, [h for h in order if best[h] == k and not mixed[h]]) for k, (lab, _) in enumerate(fams)] \
+            + [('mixed', [h for h in order if mixed[h]])]
+        tgroups = [(lab, hs) for lab, hs in tgroups if hs]
         _per_head(P1, v >= 0, ht.TERM_LABELS, 'How much of each head goes to each Euler term?',
-                  "% of the head's contribution", 100 / 6, os.path.join(out, 'h3_terms.png'), order, groups, lines_on)
+                  "% of the head's contribution", 100 / 6, os.path.join(out, 'h3_terms.png'),
+                  [h for _, hs in tgroups for h in hs], tgroups, lines_on)
         _per_head(P2, np.ones_like(P2, bool), [d for d, _ in ht.DERIVS], 'How much of each head goes to each derivative?',
                   "% of the head's input weight", 100 / len(ht.DERIVS), os.path.join(out, 'h3_derivatives.png'),
                   order, groups, lines_on)
@@ -1007,9 +1186,5 @@ if __name__ == '__main__':
     os.makedirs(out, exist_ok=True)
     np.savez(os.path.join(out, 'hypotheses.npz'), **r)
 
-    ref = None
-    if cfg['untrained_reference']:   # same architecture, fresh random weights: "learned nothing"
-        torch.manual_seed(cfg['seed'])
-        ref = run(type(model)(model_cfg).to(device).eval(), iter_frames(cfg, data_cfg, Nx, device), cfg, ev, full=False)
-    make_figures(r, out, cfg, ref, (cfg.get('term_groups') or {}).get(model_cfg['name']))
+    make_figures(r, out, cfg, (cfg.get('term_groups') or {}).get(model_cfg['name']))
     print('saved to', out)
