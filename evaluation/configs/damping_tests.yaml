@@ -1,7 +1,6 @@
 # Damping tests config (evaluation/damping_tests.py), any model. Values are starting guesses, to tune.
 model: experiments/bt_rasa/config.yaml   # or another experiments/<name>/config.yaml (or pass --model). Default weights: <model_save_dir>/model.pt
 data: experiments/rasa/dataset_config.yaml
-
 split: test
 samples: [0, 1, 2]               # positions in the split; pick ones with clear roll-ups
 steps: 120                       # rollout length from frame 0
@@ -28,5 +27,15 @@ variants:                        # weights: missing = model.pt; {name} = model n
     weights: checkpoints/{name}/stage3_best.pt
   - label: smoothing_heads_off
     heads_off: true
+
+jump_probe:                      # wiggle growth at a clean jump, hand-made states (remove the block to skip)
+  jumps: [contact, moving, pressure]
+  ratios: [1.1, 1.5, 3.0, 10.0]  # rho ratio (contact, moving) or P ratio (pressure)
+  courants: [1.0, 1.5, 2.0]      # C = dt N / L (|u| + |v| + 2c), max over both sides
+  steps: 20
+  measure_from: 5                # g measured over steps measure_from..steps (skips the first-step transient)
+  band: 10                       # cells within this distance of a jump
+  edge: 8                        # rows / columns left out at the domain edges
+  eps: 1.0e-4                    # noise size, relative to the mean of each variable
 
 out_dir: results/damping/        # results go to out_dir/<model name>/

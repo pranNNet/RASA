@@ -71,7 +71,6 @@
 #         if return_attn:
 #             return delta, alpha
 #         return delta
-
 '''
 stencil_heads.py
  
@@ -108,6 +107,7 @@ class StencilHeads(nn.Module):
 
         self.register_buffer('offsets', offsets.float()) # [17, 2] (RPA)
 
+
     def mix(self, h, feat, phi):
         '''
         h [Q, d] router output, feat [Q, K, N_tap] tap features (keys), phi [Q, K, N_val] payload (values)
@@ -127,8 +127,13 @@ class StencilHeads(nn.Module):
         dbar = alpha @ self.offsets.to(phi)     # [Q, H, 2]
 
         # coefficients
-        inp = torch.cat([h[:, None].expand(Q, H, -1), dbar], dim=-1)        # [Q, H, d+2]
-        coef = torch.einsum('qhi,hio->qho', inp, self.W_C) + self.b_C       # [Q, H, N_val + N_out]
+        # [h, dbar] @ W_C split into its h rows and dbar rows: h is the same for every head, so its
+        # part is one matmul for all heads (no [Q, H, d+2] copy). Same math as cat + einsum.
+        D = h.shape[1]
+        W_h = self.W_C[:, :D].permute(1, 0, 2).reshape(D, -1)              # [d, H * (N_val + N_out)]
+        coef = ((h @ W_h).view(Q, H, -1)
+                + dbar[..., 0:1] * self.W_C[:, D] + dbar[..., 1:2] * self.W_C[:, D + 1]
+                + self.b_C)                                                  # [Q, H, N_val + N_out]
         a, b = coef[..., :self.N_val], coef[..., self.N_val:]
         l = a / torch.sqrt((a **2).sum(-1, keepdim=True) + 1e-6)        # [Q, H, N_val], |l| < 1
         r = self.r_max * torch.tanh(b)      # [Q, H, N_out]

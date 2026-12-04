@@ -11,8 +11,9 @@ Also returns the tap features, which the flux heads use as keys.
 import torch
 import torch.nn as nn
 
-from model.flux.rusanov import speed
+from model.flux.physics import speed
 from model.rfa.face_stencil import FACE_OFFSETS, A, B
+
 
 class Encoder(nn.Module):
     def __init__(self, N_tap, N_query, d_model, dt, dx, a_inf, scales):

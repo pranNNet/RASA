@@ -2,7 +2,7 @@
 trainloop
 
 we trainin' yo
-Run from rasa/:  python -m train.trainloop [--train experiments/RASA/train_config.yaml --model experiments/RASA/config.yaml --data experiments/RASA/dataset_config.yaml]
+Run from rasa/:  python -m train.trainloop [--train experiments/rasa/train_config.yaml --model experiments/rasa/config.yaml --data experiments/rasa/dataset_config.yaml]
 '''
 import os
 import sys
@@ -20,13 +20,14 @@ from model.rpac.rpac import RPAC
 from model.rfa.rfa import RFA
 from model.bt_rasa.bt_rasa import BTRASA, BTRASABase
 from model.ls_rasa.ls_rasa import LSRASA
-from model.ls_rasa.ls_rasa_c import LSRASAC
 from train.dataset import RASADataset
 from train.loss import per_level_loss
 
 STAGES = ['stage1', 'stage2', 'stage3'] #should be an input parameter to the training
-MODELS = {'RASA': RASA, 'RPA': RPA, 'RPAC': RPAC, 'RFA': RFA, 'BT-RASA': BTRASA, 'BT-RASA-base': BTRASABase,
-          'LS-RASA': LSRASA, 'LS-RASA-C': LSRASAC}   # model_cfg['type'] -> class
+MODELS = {'RASA': RASA, 'RPA': RPA, 
+          'RPAC': RPAC, 'RFA': RFA, 
+          'BT-RASA': BTRASA, 'BT-RASA-base': BTRASABase,
+          'LS-RASA': LSRASA}   # model_cfg['type'] -> class
 
 # Helper
 def span(model, k):
@@ -382,13 +383,13 @@ if __name__ == '__main__':
     p.add_argument('--restart', action='store_true', help='resume from last.pt if it exists')
     args = p.parse_args()
  
-    torch.cuda.set_per_process_memory_fraction(0.99)   # cap PyTorch at 95% of the GPU's memory
-    torch.cuda.memory._record_memory_history(max_entries=100000)
-    try:
-        train_RASA(train_cfg_path=args.train,
-                   model_cfg_path=args.model,
-                   data_cfg_path=args.data,
-                   restart=args.restart)
-    except torch.cuda.OutOfMemoryError:
-        torch.cuda.memory._dump_snapshot('oom.pickle')
-        raise
+    # torch.cuda.set_per_process_memory_fraction(0.99)   # cap PyTorch at 95% of the GPU's memory
+    # torch.cuda.memory._record_memory_history(max_entries=100000)
+    # try:
+    train_RASA(train_cfg_path=args.train,
+                model_cfg_path=args.model,
+                data_cfg_path=args.data,
+                restart=args.restart)
+    # except torch.cuda.OutOfMemoryError:
+    #     torch.cuda.memory._dump_snapshot('oom.pickle')
+    #     raise

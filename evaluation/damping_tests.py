@@ -6,8 +6,17 @@ Damping tests for roll-ups. For every variant in the config (a weights file and/
   one step:  start from the TRUE frame f, predict one step, compare with true frame f+1  (test 2)
 Sharpness = peak vorticity, kinetic energy at small scales (see sharpness.py), inside cfg['region'].
 Prints a table, saves out_dir/<model>/<label>.npz and damping.png.
+  jump probe (optional, cfg['jump_probe']): wiggle growth at a clean jump, on hand-made states (no data).
+             A flat jump across x (same in y) is stepped twice, clean and with tiny white noise. g = growth per step
+             of the checkerboard part of the difference, in a band around the jump, over steps measure_from..steps
+             (g < 1 damps, g > 1 amplifies; nan = the run blew up). Swept over
+               jump type  contact (rho ratio, same P, at rest), moving (same, both sides at Mach 0.5 of the left),
+                          pressure (P ratio, same rho, at rest: shock + contact + rarefaction)
+               ratio      jump ratio
+               Courant    C = dt N / L (|u| + |v| + 2c), max over both sides, set by scaling P
+             Saved as jump_g [jumps, ratios, courants] in <label>.npz, plotted in jump_probe.png.
 
-Run from rasa/:  python -m evaluation.damping_tests --config evaluation/configs/damping_tests.yaml [--model experiments/RPA/config.yaml]
+Run from rasa/:  python -m evaluation.damping_tests --config evaluation/configs/damping_tests.yaml [--model experiments/rpa/config.yaml]
 '''
 import argparse
 import os
@@ -18,6 +27,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from preprocess.data import load_config, load_window, sample_path, split_indices
 from evaluation.evaluate import box_average, load_model
@@ -97,6 +107,107 @@ def plot(results, cfg, out):
     fig.savefig(os.path.join(out, 'damping.png'), dpi=130)
 
 
+def checkerboard_part(E):
+    '''E [1, 4, N, N] -> its checkerboard part (3 modes, local amplitude by a 5 x 5 binomial)'''
+    N = E.shape[-1]
+    i = torch.arange(N, device=E.device)
+    pi, pj = (-1.0) ** i[:, None], (-1.0) ** i[None, :]
+    w = torch.tensor([1., 4., 6., 4., 1.], device=E.device) / 16
+    K = (w[:, None] * w[None, :]).expand(4, 1, 5, 5).contiguous()
+    C = torch.zeros_like(E)
+    for cb in (pi * pj, pi.expand(N, N), pj.expand(N, N)):
+        C += F.conv2d(F.pad(E * cb, (2, 2, 2, 2), mode='replicate'), K, groups=4) * cb
+    return C
+
+
+def jump_band(X, band, edge):
+    '''X [1, 4, N, N] raw -> [N, N] bool: cells within band of a log rho or log P jump > 0.01, domain edges left out'''
+    L = torch.stack([X[0, 0].log(), X[0, 3].log()])
+    j = torch.zeros_like(L[0])
+    for d in (0, 1):
+        dl = (L.diff(dim=d + 1).abs() > 0.01).any(0).float()
+        j = j + F.pad(dl, (0, 1) if d else (0, 0, 0, 1))
+    m = F.max_pool2d(j[None, None], 2 * band + 1, 1, band)[0, 0] > 0
+    m[:edge], m[-edge:], m[:, :edge], m[:, -edge:] = False, False, False, False
+    return m
+
+
+def jump_state(kind, r, C, N, gamma, cf):
+    '''raw [1, 4, N, N]: left (x < N/2) and right of a jump, P scaled so the max Courant is C (cf = dt N / L)'''
+    rhoL, rhoR, PL, PR = 1.0, 1.0, 1.0, 1.0
+    if kind in ('contact', 'moving'):
+        rhoR = r
+    else:
+        PL = r
+    cL, cR = (gamma * PL / rhoL) ** 0.5, (gamma * PR / rhoR) ** 0.5
+    u = (0.5 if kind == 'moving' else 0.0) * cL
+    s = (C / (cf * max(u + 2 * cL, u + 2 * cR))) ** 2     # c and u scale by sqrt(s)
+    X = torch.zeros(1, 4, N, N)
+    X[0, 0, :N // 2], X[0, 0, N // 2:] = rhoL, rhoR
+    X[0, 3, :N // 2], X[0, 3, N // 2:] = PL * s, PR * s
+    X[0, 1] = u * s ** 0.5
+    return X
+
+
+def jump_probe(model, jp, N, cf, gamma, device):
+    '''-> g [jumps, ratios, courants] (nan where the run blew up)'''
+    def rms_on(E, m):
+        return E[..., m].pow(2).mean().sqrt().item()
+
+    g = np.full((len(jp['jumps']), len(jp['ratios']), len(jp['courants'])), np.nan)
+    for a, kind in enumerate(jp['jumps']):
+        for b, r in enumerate(jp['ratios']):
+            for c, C in enumerate(jp['courants']):
+                X = jump_state(kind, r, C, N, gamma, cf).to(device)
+                S = torch.stack([X[0, 0].mean(), *[(gamma * X[0, 3] / X[0, 0]).sqrt().mean()] * 2,
+                                 X[0, 3].mean()]).view(1, 4, 1, 1)     # size per variable
+                torch.manual_seed(0)
+                d = torch.randn(X.shape, device=device)
+                d = d / d.abs().amax()
+                A, B = X, X + jp['eps'] * S * d
+                c0 = rms_on(checkerboard_part(d), jump_band(X, jp['band'], jp['edge']))
+                size = {}
+                with torch.no_grad():
+                    for n in range(1, jp['steps'] + 1):
+                        A, B = A + model(A), B + model(B)
+                        if not (torch.isfinite(A).all() and torch.isfinite(B).all()):
+                            break
+                        if n in (jp['measure_from'], jp['steps']):
+                            m = jump_band(A, jp['band'], jp['edge'])
+                            size[n] = rms_on(checkerboard_part((B - A) / (jp['eps'] * S)), m) / c0
+                if len(size) == 2:
+                    g[a, b, c] = (size[jp['steps']] / size[jp['measure_from']]) ** (1 / (jp['steps'] - jp['measure_from']))
+    return g
+
+
+def report_jump(label, g, jp):
+    print(f'\n== {label}: jump probe ==   g = wiggle growth per step at the jump (< 1 damps, nan = blew up)')
+    print('jump      ratio' + ''.join(f'   C={C:<5}' for C in jp['courants']))
+    for a, kind in enumerate(jp['jumps']):
+        for b, r in enumerate(jp['ratios']):
+            print(f'{kind:9s} {r:5.1f}' + ''.join(f'   {g[a, b, c]:7.3f}' for c in range(len(jp['courants']))))
+
+
+def plot_jump(results, jp, out):
+    J = jp['jumps']
+    fig, ax = plt.subplots(1, len(J), figsize=(4.5 * len(J), 4), sharey=True, squeeze=False)
+    styles = ['-', '--', ':', '-.']
+    for i, (label, r) in enumerate(results.items()):
+        if 'jump_g' not in r:
+            continue
+        for a in range(len(J)):
+            for c, C in enumerate(jp['courants']):
+                ax[0, a].semilogx(jp['ratios'], r['jump_g'][a, :, c], styles[c % 4], marker='o', color=f'C{i}',
+                                  label=f'{label}, C={C}' if a == 0 else None)
+    for a, kind in enumerate(J):
+        ax[0, a].axhline(1, color='grey', lw=0.8, ls='--')
+        ax[0, a].set(xlabel='jump ratio', title=kind)
+    ax[0, 0].set_ylabel('wiggle growth per step g')
+    ax[0, 0].legend(fontsize=7)
+    fig.tight_layout()
+    fig.savefig(os.path.join(out, 'jump_probe.png'), dpi=130)
+
+
 if __name__ == '__main__':
     p = argparse.ArgumentParser()
     p.add_argument('--config', default='evaluation/configs/damping_tests.yaml')
@@ -107,7 +218,9 @@ if __name__ == '__main__':
     model_cfg = load_config(args.model or cfg['model'])
     data_cfg = load_config(cfg['data'])
     name, gamma = model_cfg['name'], data_cfg['gamma']
-    Nx, dx = model_cfg['physics']['domain']['Nx'], model_cfg['physics']['domain']['Lx'] / model_cfg['physics']['domain']['Nx']
+    dom = model_cfg['physics']['domain']
+    Nx, dx = dom['Nx'], dom['Lx'] / dom['Nx']
+    jp = cfg.get('jump_probe')
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     out = os.path.join(cfg['out_dir'], name)
     os.makedirs(out, exist_ok=True)
@@ -130,9 +243,15 @@ if __name__ == '__main__':
             for h in (cfg['smoothing_heads'].get(name, []) if v.get('heads_off') else []):
                 stack.enter_context(head_off(model, h))
             r = run_variant(model, truth, cfg, dx, device)
+            if jp:
+                r['jump_g'] = jump_probe(model, jp, Nx, dom['dt'] * Nx / dom['Lx'], gamma, device)
         results[v['label']] = r
         np.savez(os.path.join(out, f"{v['label']}.npz"), **r)
         report(v['label'], r, cfg)
+        if jp:
+            report_jump(v['label'], r['jump_g'], jp)
 
     plot(results, cfg, out)
+    if jp:
+        plot_jump(results, jp, out)
     print('\nsaved to', out)

@@ -39,7 +39,7 @@ H3  What role does each head play? (a head can do physics, numerics, both or nei
     h3_shock_vs_smooth.png  one smooth and one shock cell at L0: log P' on the taps and their weight on new log P'
     h3_shock_lean.md   L0, smooth vs shock cells: does the stencil lean to one side of the pressure gradient? (lean)
 
-Run from rasa/:  python -m evaluation.attn_diagnostics --config evaluation/configs/attn_diag.yaml [--model experiments/BT-RASA/config.yaml]
+Run from rasa/:  python -m evaluation.attn_diagnostics --config evaluation/configs/attn_diag.yaml [--model experiments/bt_rasa/config.yaml]
 '''
 import os
 import warnings
@@ -708,15 +708,9 @@ def _hist(ax, x, y, level, cloud, ref, slopes_in_legend=True):
     ax.set_xlim(lim)
     ax.set_ylim(lim)
 
-def _base_fit(ax, b, x, y):
-    '''conservative models: best-fit line of the Rusanov flux alone (b = its cell numbers), if there are any'''
-    if x in b:
-        sl, lim = _slope(b[x], b[y]), ax.get_xlim()
-        ax.plot(lim, [sl * lim[0], sl * lim[1]], color='0.5', lw=1.5, ls=':', label=f'Rusanov flux alone: slope {sl:.2f}')
-
-def _per_level(ax, v, ref, level, s, L, ylabel, zero='Euler (about 0)', base=None):
+def _per_level(ax, v, ref, level, s, L, ylabel, zero='Euler (about 0)'):
     '''model median per level with the middle 50% of cells as bars, first-order upwind's median (if given),
-    a reference line at 0, and base = (values, level) of the conservative models' Rusanov flux alone (if given)'''
+    and a reference line at 0'''
     q = np.array([np.nanpercentile(v[level == l], [25, 50, 75]) if (level == l).any() else [np.nan] * 3
                   for l in range(L)])
     if zero:
@@ -724,10 +718,6 @@ def _per_level(ax, v, ref, level, s, L, ylabel, zero='Euler (about 0)', base=Non
     if ref is not None:
         ax.plot(s, [np.median(ref[level == l]) if (level == l).any() else np.nan for l in range(L)],
                 'o--', color='C3', label='first-order upwind')
-    if base is not None:
-        bv, bl = base
-        ax.plot(s, [np.nanmedian(bv[bl == l]) if (bl == l).any() else np.nan for l in range(L)],
-                's--', color='0.5', label='Rusanov flux alone')
     ax.errorbar(s, q[:, 1], yerr=[q[:, 1] - q[:, 0], q[:, 2] - q[:, 1]], fmt='o-', color='k', capsize=3,
                 label='model (bars: middle 50% of cells)')
     ax.set_xscale('log', base=2)
@@ -856,7 +846,6 @@ def _make_figures(r, out, cfg, term_groups=None):
     L = len(r['cell_size'])
     s = r['cell_size']
     c = {k[5:]: r[k] for k in r if k.startswith('cell_')}
-    b = {k[5:]: r[k] for k in r if k.startswith('base_')}             # conservative models: Rusanov flux alone
     cloud = cfg.get('cloud', True)
     lev = lambda: [plt.Line2D([], [], color='k', lw=1.5)] + \
         [plt.Line2D([], [], color=f'C{l}', ls='--') for l in range(L)]
@@ -866,7 +855,6 @@ def _make_figures(r, out, cfg, term_groups=None):
         fig, axs = plt.subplots(1, 2, figsize=(8, 3.9))
         for ax, v, lab in [(axs[0], 'speed_rho', "density, log ρ'"), (axs[1], 'speed_P', "pressure, log P'")]:
             _hist(ax, c['u'], c[v], c['level'], cloud, 'Euler: advected at |u|')
-            _base_fit(ax, b, 'u', v)
             ax.set(title=lab, xlabel='flow speed |u|', ylabel='model advection speed')
             ax.legend(loc='lower right')
         fig.suptitle('Does the model advect density and pressure at the flow speed?')
@@ -875,7 +863,6 @@ def _make_figures(r, out, cfg, term_groups=None):
 
         fig, ax = plt.subplots(figsize=(4.4, 4.2))
         _hist(ax, c['force_true'], c['force'], c['level'], cloud, 'Euler')
-        _base_fit(ax, b, 'force_true', 'force')
         ax.set(xlabel=r"$(a_\infty/\gamma)\,c'^2$", ylabel=r"model coefficient on $\nabla \log P'$")
         ax.legend(loc='lower right')
         fig.suptitle('Does a pressure gradient push the flow\nas hard as in Euler?')
@@ -891,10 +878,6 @@ def _make_figures(r, out, cfg, term_groups=None):
                 mean, lo, hi = boot(per, cfg['n_boot'], cfg['ci'], rng)
                 x = s * 2 ** ((j - 0.5) * 0.08)                         # small offset so the bars do not overlap
                 ax.errorbar(x, mean, yerr=[mean - lo, hi - mean], fmt=f'{m}-', color=f'C{j}', capsize=3, label=lab)
-                if 'nu_sound' in b:
-                    bv = b[key] / b['damp_up']
-                    ax.plot(s, [np.nanmean(bv[b['level'] == l]) if (b['level'] == l).any() else np.nan for l in range(L)],
-                            f'{m}--', color=f'C{j}', mfc='none', label='Rusanov flux alone' if j else None)
             dd = cfg.get('data_damping_L0')
             if dd:                                                       # the data's own value, reliable at L0 only
                 for j, key in enumerate(['sound', 'slow']):
@@ -916,8 +899,7 @@ def _make_figures(r, out, cfg, term_groups=None):
 
         if 'disp_rho' in c:
             fig, ax = plt.subplots(figsize=(4.8, 4))
-            _per_level(ax, dispersion(c), c.get('disp_up'), c['level'], s, L, 'dispersion coefficient',
-                       base=(dispersion(b), b['level']) if 'disp_rho' in b else None)
+            _per_level(ax, dispersion(c), c.get('disp_up'), c['level'], s, L, 'dispersion coefficient')
             fig.suptitle('How much dispersion does\nthe model add at each level?')
             _save(fig, out, 'h1_dispersion.png')
 
@@ -1171,7 +1153,7 @@ if __name__ == '__main__':
     from evaluation.evaluate import load_model
     p = argparse.ArgumentParser()
     p.add_argument('--config', default='evaluation/configs/attn_diag.yaml')
-    p.add_argument('--model', default=None, help='model config, overrides the one in --config (e.g. experiments/RPA/config.yaml)')
+    p.add_argument('--model', default=None, help='model config, overrides the one in --config (e.g. experiments/rpa/config.yaml)')
     args = p.parse_args()
 
     cfg = load_config(args.config)

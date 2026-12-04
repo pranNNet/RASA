@@ -27,6 +27,9 @@ stencil_heads:  # replaces decoder
   d_k: 8
   r_max: 2.0
 
+execution:
+  chunk_size: 131072  # cells per network pass (null = all at once). Sized for a 40 GB A100
+  checkpoint: false   # true = recompute each chunk in backward to save memory (slower). Off on 40 GB
 
 physics:
   gamma: 1.4

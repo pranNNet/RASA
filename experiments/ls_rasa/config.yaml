@@ -1,5 +1,5 @@
-# LS-RASA model config (RASA v2.5, default). Same as experiments/BT-RASA/config.yaml except
-# type, name, save dir, stencil, step and e2. Values marked guess are starting points to tune.
+# LS-RASA model config. Same as experiments/bt_rasa/config.yaml except
+# type, name, save dir, stencil, step and redo. Values marked guess are starting points to tune.
 
 name: LS-RASA
 type: LS-RASA
@@ -11,13 +11,13 @@ refine:
   dilation: 1 #w: grow L0 by w coarse cells on each side (then each region also grows by ceil(max Courant number))
   block_size: 4 # B: round each level's region up to B x B blocks of that level
 
-stencil:      # E7: 33 taps = own-level 3 x 3 + rings of 8 at 2s, 4s, 8s
-  rings: averaged   # averaged (bilinear in the level averaged by 2, 4, 8) | dilated (own-level cells, gate 3)
+stencil:      # ring stencil: 33 taps = own-level 3 x 3 + rings of 8 at 2s, 4s, 8s
+  rings: averaged   # averaged (bilinear in the level averaged by 2, 4, 8) | dilated (own-level cells, for comparison)
 
 step:
-  subcycle: false   # true: L1 steps 2 dt, L2 4 dt; one call then covers 4k snapshots (gate 7)
+  subcycle: false   # true: L1 steps 2 dt, L2 4 dt; one call then covers 4k snapshots
 
-e2:           # per-block check and redo, inference only (model.eval()); on for gate 5
+redo:           # per-block check and redo, inference only (model.eval())
   enabled: false
   rel: 0.05         # guess: fail if log rho or log P leaves the old tap range widened by rel * range + abs
   abs: 0.01         # guess
@@ -43,8 +43,8 @@ stencil_heads:  # keyed on psi (F numbers)
   r_max: 2.0
 
 execution:
-  chunk_size: 32768   # cells per network pass. Keep a multiple of block_size^2. 33 taps use ~2x the memory of 17 (guess)
-  checkpoint: true
+  chunk_size: 131072  # cells per network pass. Keep a multiple of block_size^2. 33 taps use ~2x the memory of 17 (guess)
+  checkpoint: false
   block_pad: 64
 
 physics:

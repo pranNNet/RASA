@@ -1,0 +1,11 @@
+# Exact Riemann check config (evaluation/conservative/riemann_check.py), for any face-flux model (RPA-C, RFA).
+model: experiments/rpac/config.yaml   # or pass --model
+weights: null                         # null = <model_save_dir>/model.pt
+cases:                                # [jump type, ratio]: contact (rho ratio, at rest), moving (rho ratio, Mach 0.5),
+  - [contact, 3.0]                    #   pressure (P ratio, at rest)
+  - [moving, 3.0]
+  - [pressure, 3.0]
+courants: [1.0, 2.0]                  # C = dt N / L (|u| + |v| + 2c), max over both sides
+faces: 3                              # faces j = -faces..faces from the jump face
+time_samples: 400                     # points in time for the exact one-step average
+out_dir: results/conservative/riemann/   # results go to out_dir/<model name>/

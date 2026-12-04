@@ -10,9 +10,11 @@ import torch
 
 from model.stencil import OFFSETS, CENTER
 
+
+
 def payload(taps, offsets=OFFSETS):
     '''
-    taps [Q, K, 4] (log rho', u', v', log P') from gather_stencil (K = 17) or gather_e7 (K = 33)
+    taps [Q, K, 4] (log rho', u', v', log P') from gather_stencil (K = 17) or gather_rings (K = 33)
     offsets [K, 2] tap offsets in units of the level's spacing
     ->
     phi [Q, 17, 12] = [dR, dx*dR, dy*dR]
@@ -30,4 +32,6 @@ def payload(taps, offsets=OFFSETS):
     dR = (taps - x_c[:, None]) * scale[:, None]     # [Q, 17, 4]
 
     off = offsets.to(taps)
-    return torch.cat([dR, off[:, 0, None] * dR, off[:, 1, None] * dR], dim=-1)
+    return torch.cat([dR, off[:, 0, None] * dR, off[:, 1, None] * dR], dim=-1)    
+
+

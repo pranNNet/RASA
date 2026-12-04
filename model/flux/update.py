@@ -13,26 +13,17 @@ import torch.nn.functional as F
 
 from model.consistency import build_levels, level_consistency, pool_mask, to_conservative
 from model.refinement import refinement_masks
-from model.flux.rusanov import flux
 from model.flux.positivity import floor_to_model
 
 
-def with_edges(Fx_int, Fy_int, X, gamma, edges=None):
+def with_edges(Fx_int, Fy_int, edges):
     '''
-    interior faces Fx_int [B, 4, n-1, n], Fy_int [B, 4, n, n-1], level X [B, 4, n, n] model variables
-    -> Fx, Fy with domain-edge faces added.
-    edges None: outflow, so the edge cell's physical flux, no correction (RPA-C with the Rusanov anchor, RFA).
-    edges (x_lo [B, 4, 1, n], x_hi, y_lo [B, 4, n, 1], y_hi): edge faces from the model (RPA-C, learned anchor).
+    interior faces Fx_int [B, 4, n-1, n], Fy_int [B, 4, n, n-1] and the model's domain-edge faces
+    edges = (x_lo [B, 4, 1, n], x_hi, y_lo [B, 4, n, 1], y_hi) -> Fx [B, 4, n+1, n], Fy [B, 4, n, n+1].
+    Edges are outflow: each model builds them consistently with the stencil's replicate padding.
     '''
-    if edges is not None:
-        x_lo, x_hi, y_lo, y_hi = edges
-        return torch.cat([x_lo, Fx_int, x_hi], dim=2), torch.cat([y_lo, Fy_int, y_hi], dim=3)
-    R = X.permute(0, 2, 3, 1)
-    fx = flux(R, 0, gamma).permute(0, 3, 1, 2)
-    fy = flux(R, 1, gamma).permute(0, 3, 1, 2)
-    Fx = torch.cat([fx[:, :, :1], Fx_int, fx[:, :, -1:]], dim=2)
-    Fy = torch.cat([fy[..., :1], Fy_int, fy[..., -1:]], dim=3)
-    return Fx, Fy
+    x_lo, x_hi, y_lo, y_hi = edges
+    return torch.cat([x_lo, Fx_int, x_hi], dim=2), torch.cat([y_lo, Fy_int, y_hi], dim=3)
 
 
 def reflux(Fx, Fy, Fx_fine, Fy_fine, cov):
@@ -82,8 +73,8 @@ def conservative_forward(model, X0_raw, level_faces, return_levels=False, return
     Same inputs and outputs as RASA.forward, plus out['floor'] = floored cells per level and
     out['edge'] [B, 4] = change of the mean (over L0 cells) scaled conserved values that came through
     the domain edges this step (for the conservation check in evaluation).
-    level_faces(X, M, cov, l, return_attn) -> interior Fx_int, Fy_int, attention list[, edge faces]
-      (cov [B, n, n] = cells of level l covered by finer levels; edge faces as with_edges, left out = physical)
+    level_faces(X, M, cov, l, return_attn) -> interior Fx_int, Fy_int, attention list, edge faces (as with_edges)
+      (cov [B, n, n] = cells of level l covered by finer levels)
     '''
     cfg, gamma = model.cfg, model.gamma
     dom, fcfg = cfg['physics']['domain'], cfg['flux']
@@ -100,8 +91,8 @@ def conservative_forward(model, X0_raw, level_faces, return_levels=False, return
         if l > 0:
             cov = pool_mask(Ms[l - 1] | cov)       # level-l cells under any finer level
 
-        Fx_int, Fy_int, W, *edges = level_faces(X, M, cov, l, return_attn)
-        Fx, Fy = with_edges(Fx_int, Fy_int, X, gamma, edges[0] if edges else None)
+        Fx_int, Fy_int, W, edges = level_faces(X, M, cov, l, return_attn)
+        Fx, Fy = with_edges(Fx_int, Fy_int, edges)
         if l > 0:
             Fx, Fy = reflux(Fx, Fy, Fx_f, Fy_f, cov)
         Fx_f, Fy_f = Fx, Fy

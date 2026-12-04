@@ -2,18 +2,14 @@
 rpac.py
 
 RPA-C: RPA with the cell update swapped for a flux update (proposal "conservative RASA").
-Each query cell sends mass, momentum and energy across its 4 faces. flux.anchor picks the send:
-  learned (update after the stability investigation, investigations/rpac_stability):
-      send = flux units (rho c, rho c^2, rho c^2, rho c^3) * (absolute part(Mach) + difference part)
-      absolute part: small MLP on the cell's Mach vector (u/c, v/c), 16 outputs. In local flux units
-        Euler's flux depends only on Mach, so this part is scale-free like the differences.
-      difference part: RPA's stencil heads on the payload (differences from the centre), 0 in uniform flow.
-      Nothing is fixed: the network learns the whole flux, the conservative analogue of RPA / BT-RASA.
-      Domain edges: a ghost copy of the edge cell (uniform surroundings, so only its absolute part) sends
-      back, so uniform flow stays exactly uniform up to the edges too.
-  rusanov (the trained v1 model; default when flux.anchor is missing):
-      send = Rusanov split send + flux units * learned correction. Rusanov is only stable below
-      Courant ~1, and the L0 steps run at ~1.3-2.5, which is what made the v1 rollouts blow up.
+Each query cell sends mass, momentum and energy across its 4 faces. The network learns the whole flux:
+  send = flux units (rho c, rho c^2, rho c^2, rho c^3) * (absolute part(Mach) + difference part)
+  absolute part: small MLP on the cell's Mach vector (u/c, v/c), 16 outputs. In local flux units
+    Euler's flux depends only on Mach, so this part is scale-free like the differences.
+  difference part: RPA's stencil heads on the payload (differences from the centre), 0 in uniform flow.
+  Domain edges (outflow): the stencil pads by replicating the edge cell, so a ghost past the edge has the
+  edge cell's own stencil. The edge face is then the edge cell's own send out minus its own send in (what an
+  interior face gives when nothing changes across it). Uniform flow stays exactly uniform up to the edges.
 A face's flux = what one side sends minus what the other sends back, used by both cells,
 so totals are exact. Payload, encoder and router are RPA's; the heads have 16 outputs.
 '''
@@ -25,26 +21,8 @@ from model.rpa.rpa import RPA
 from model.rpa.payload import payload
 from model.rpa.stencil_heads import StencilHeads
 from model.stencil import gather_stencil, CENTER
-from model.flux.rusanov import speed, send, flux_scale
+from model.flux.physics import flux_scale
 from model.flux.update import conservative_forward
-
-# (tap index in OFFSETS, axis, sign) for the 4 sends: east (+x), west (-x), north (+y), south (-y)
-DIRS = [(7, 0, 1), (1, 0, -1), (5, 1, 1), (3, 1, -1)]
-
-
-def base_sends(taps, gamma, beta=1.0):
-    '''
-    taps [Q, K, 4] model variables -> Rusanov split sends [Q, 4 dirs, 4 vars] (scaled conserved)
-    face speed = max of |u_n| + c of the cell and that neighbour, so both sides use the same one
-    beta: weight on the dissipation part 1/2 lam Q (LS-RASA-C). 1 = Rusanov, 0 = central flux
-    '''
-    Rc = taps[:, CENTER]
-    out = []
-    for k, d, s in DIRS:
-        lam = beta * torch.maximum(speed(Rc, d), speed(taps[:, k], d))
-        out.append(send(Rc, lam, d, s, gamma))
-    return torch.stack(out, dim=1)
-
 
 def ring(M, cov):
     '''
@@ -61,11 +39,11 @@ class AbsoluteSends(nn.Module):
     Mach (u/c, v/c) [Q, 2] -> absolute part of the 4 sends [Q, 16] (dirs E, W, N, S x 4 vars), in flux units.
     Last layer zero-init, so with the zero-init heads the model starts at no flux (delta = 0), like RPA.
     '''
-    def __init__(self, N_hidden=64):
+    def __init__(self, N_hidden=64, N_out=16):
         super().__init__()
         self.net = nn.Sequential(nn.Linear(2, N_hidden), nn.GELU(),
                                  nn.Linear(N_hidden, N_hidden), nn.GELU(),
-                                 nn.Linear(N_hidden, 16))
+                                 nn.Linear(N_hidden, N_out))
         with torch.no_grad():
             self.net[-1].weight.zero_()
             self.net[-1].bias.zero_()
@@ -82,13 +60,9 @@ def units(R):
 
 class RPAC(RPA):
     def build_network(self, cfg):
-        '''RPA's network, with heads that output 16 sends instead of a 4-value delta
-        (+ the absolute-send MLP with the learned anchor)'''
+        '''RPA's network, with heads that output 16 sends instead of a 4-value delta, plus the absolute-send MLP'''
         super().build_network(cfg)
-        self.anchor = cfg['flux'].get('anchor', 'rusanov')
-        assert self.anchor in ('rusanov', 'learned'), f'flux.anchor {self.anchor}: rusanov or learned'
-        if self.anchor == 'learned':
-            self.Absolute = AbsoluteSends(cfg['flux'].get('abs_hidden', 64))
+        self.Absolute = AbsoluteSends(cfg['flux'].get('abs_hidden', 64))
         self.Heads = StencilHeads(
             d_model = cfg['attn']['d_model'],
             N_heads = cfg['stencil_heads']['N_heads'],
@@ -117,19 +91,7 @@ class RPAC(RPA):
             W = W + [alpha]
 
         scale, mach = units(taps[:, CENTER])                             # [Q, 4], [Q, 2]
-        if self.anchor == 'learned':
-            return scale[:, None] * (self.Absolute(mach) + corr).view(-1, 4, 4), W
-        return base_sends(taps, self.gamma) + scale[:, None] * corr.view(-1, 4, 4), W
-
-    def ghost_sends(self, X):
-        '''
-        X [B, 4, ...] cells -> sends [B, 4 dirs, 4 vars, ...] of a copy of each cell with uniform surroundings
-        (payload 0, so the difference part is 0 and only the absolute part is left). Learned anchor only.
-        '''
-        R = X.movedim(1, -1)                                             # [B, ..., 4]
-        scale, mach = units(R)
-        S = scale[..., None, :] * self.Absolute(mach).view(*mach.shape[:-1], 4, 4)   # [B, ..., dir, var]
-        return S.movedim(-2, 1).movedim(-1, 2)
+        return scale[:, None] * (self.Absolute(mach) + corr).view(-1, 4, 4), W
 
     def level_faces(self, X, M, cov, l, return_attn=False):
         '''
@@ -150,15 +112,10 @@ class RPAC(RPA):
 
         Fx_int = S[:, 0, :, :-1, :] - S[:, 1, :, 1:, :]   # east send of row k-1 minus west send of row k
         Fy_int = S[:, 2, :, :, :-1] - S[:, 3, :, :, 1:]
-        if self.anchor == 'rusanov':
-            return Fx_int, Fy_int, W                      # edges: physical flux (with_edges)
-
-        # domain edges: the edge cell's own send against a ghost copy of it (outflow), so uniform flow is exact.
-        # Only cells in M use them; other edge cells have S = 0 there, and their updates are not used.
-        gx_lo, gx_hi = self.ghost_sends(X[:, :, :1]), self.ghost_sends(X[:, :, -1:])      # [B, 4, 4, 1, n]
-        gy_lo, gy_hi = self.ghost_sends(X[..., :1]), self.ghost_sends(X[..., -1:])        # [B, 4, 4, n, 1]
-        edges = (gx_lo[:, 0] - S[:, 1, :, :1], S[:, 0, :, -1:] - gx_hi[:, 1],
-                 gy_lo[:, 2] - S[:, 3, :, :, :1], S[:, 2, :, :, -1:] - gy_hi[:, 3])
+        # domain edges (outflow): a replicate ghost has the edge cell's own stencil, so the edge face is the cell's
+        # own send out minus its own send in. Only cells in M use them; other edge cells have S = 0 there.
+        own_x, own_y = S[:, 0] - S[:, 1], S[:, 2] - S[:, 3]             # [B, 4, n, n]
+        edges = (own_x[:, :, :1], own_x[:, :, -1:], own_y[..., :1], own_y[..., -1:])
         return Fx_int, Fy_int, W, edges
 
     def forward(self, X0, return_levels=False, return_attn=False):

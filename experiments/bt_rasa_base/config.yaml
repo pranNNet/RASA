@@ -31,8 +31,8 @@ decoder:
   N_out: 4
 
 execution:
-  chunk_size: 32768   # cells per network pass (null = all at once). Keep a multiple of block_size^2 so chunks hold whole tiles
-  checkpoint: true    # recompute each chunk in backward to save memory (training only)
+  chunk_size: 131072   # cells per network pass (null = all at once). Keep a multiple of block_size^2 so chunks hold whole tiles
+  checkpoint: false    # recompute each chunk in backward to save memory (training only)
   block_pad: 64       # active block count rounded up to a multiple of this (fixed shapes)
 
 physics:

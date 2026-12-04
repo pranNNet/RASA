@@ -1,5 +1,5 @@
-# RPA-C model config: same as experiments/RASA/config.yaml (RPA) except name/type, stencil_heads.N_out and the flux section
-# Update after the stability investigation: learned anchor, no Rusanov. The trained v1 model is config_rusanov.yaml.
+# RPA-C model config: same as experiments/rasa/config.yaml (RPA) except name/type, stencil_heads.N_out and the flux section
+# The network learns the whole flux (absolute part on Mach + stencil-head differences).
 
 name: RPAC
 type: RPAC
@@ -31,16 +31,14 @@ stencil_heads:  # replaces decoder
 
 
 flux:   # conservative update (shared with RFA)
-  anchor: learned    # learned: the network learns the whole flux (absolute part on Mach + stencil-head differences).
-                     # rusanov: v1, Rusanov + learned correction (unstable at our L0 Courant, see config_rusanov.yaml)
   abs_hidden: 64     # width of the absolute-part MLP (Mach -> 16 sends). Starting guess
   fill: minmod       # coarse-to-fine fill: minmod (limited) or bilinear (RASA/RPA upsample)
   rho_min: 1.0e-6    # floor on rho' (model units). Starting guess
   p_min: 1.0e-6      # floor on P' (model units). Starting guess
 
 execution:
-  chunk_size: 32768   # cells per network pass (null = all at once). Starting guess for 8 GB
-  checkpoint: true    # recompute each chunk in backward to save memory (training only)
+  chunk_size: 131072  # cells per network pass (null = all at once). Sized for a 40 GB A100
+  checkpoint: false   # true = recompute each chunk in backward to save memory (slower). Off on 40 GB
 
 physics:
   gamma: 1.4

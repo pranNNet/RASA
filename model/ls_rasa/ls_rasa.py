@@ -1,12 +1,12 @@
 '''
 ls_rasa.py
 
-LS-RASA (RASA v2.5, default): BT-RASA with
-- E7 stencil: 33 taps, own-level 3 x 3 plus rings of 8 at 2s, 4s, 8s read from the level averaged
-  by 2, 4, 8 (context arrays), bilinear at the exact point (model/stencil.py gather_e7)
+LS-RASA: BT-RASA with
+- ring stencil: 33 taps, own-level 3 x 3 plus rings of 8 at 2s, 4s, 8s read from the level averaged
+  by 2, 4, 8 (context arrays), bilinear at the exact point (model/stencil.py gather_rings)
 - variable step: one call covers k snapshots, dt = k * config dt (the query's Courant input sees it)
 - large-step masks: each refined region grown by ceil(max Courant number) cells before rounding to blocks
-- E2: per-block check and redo with substeps (inference only, e2.enabled)
+- redo: per-block check and redo with substeps (inference only, redo.enabled)
 - per-block subcycling (step.subcycle): level l steps 2^l dt, so one call covers 2^(M-1) k snapshots
 Payload, encoder, tap lift, folded router, stencil heads, tiles and level consistency are BT-RASA's.
 '''
@@ -18,13 +18,15 @@ import torch.nn as nn
 from model.bt_rasa.bt_rasa import BTRASA
 from model.consistency import build_levels, level_consistency
 from model.refinement import refinement_masks
-from model.stencil import E7_OFFSETS, gather_e7
+from model.stencil import RING_OFFSETS, gather_rings
 from model.ls_rasa.check_redo import block_fail, fail_cells
+
 
 def courant(X, l, dt, a_inf, dx):
     '''X [B, 4, n, n] model variables of level l -> local Courant number (|u| + c) dt / s, [B, n, n]'''
     c = torch.exp(0.5 * (X[:, 3] - X[:, 0]))
     return (torch.sqrt(X[:, 1]**2 + X[:, 2]**2) + c) * a_inf * dt / (2**l * dx)
+
 
 class LSRASA(BTRASA):
     def build_network(self, cfg):
@@ -34,15 +36,15 @@ class LSRASA(BTRASA):
         self.dt0, self.dx = dom['dt'], dom['Lx'] / dom['Nx']
         self.rings = (cfg.get('stencil') or {}).get('rings', 'averaged')
 
-        K = len(E7_OFFSETS)
-        self.Encoder.offsets = E7_OFFSETS.float()     # [33, 2]
-        self.Heads.offsets = E7_OFFSETS.float()
+        K = len(RING_OFFSETS)
+        self.Encoder.offsets = RING_OFFSETS.float()     # [33, 2]
+        self.Heads.offsets = RING_OFFSETS.float()
         for layer in self.Router.layers:
             layer.P = nn.Parameter(torch.zeros(layer.H, K, layer.d_h))
 
     def gather(self, X, M):
-        '''E7 tiles: taps [Q, 33, 4], (b, i, j), keep'''
-        return gather_e7(X, M, self.cfg['refine']['block_size'],
+        '''ring-stencil tiles: taps [Q, 33, 4], (b, i, j), keep'''
+        return gather_rings(X, M, self.cfg['refine']['block_size'],
                          pad=self.cfg.get('execution', {}).get('block_pad', 1),
                          rings=self.rings, gamma=self.gamma)
 
@@ -56,7 +58,7 @@ class LSRASA(BTRASA):
         '''
         one step of level l. X [B, 4, n, n] level (model variables), M [B, n, n] its mask, dt its step
         ->
-        X_new [B, 4, n, n], (x_new [Q, 4], (b, i, j)) of the M cells, attention maps, E2 counts
+        X_new [B, 4, n, n], (x_new [Q, 4], (b, i, j)) of the M cells, attention maps, redo counts
         '''
         taps, (b, i, j), keep = self.gather(X, M)
         if len(b) == 0:
@@ -66,26 +68,26 @@ class LSRASA(BTRASA):
         Xl = X.clone()
         Xl[b[keep], :, i[keep], j[keep]] = x[keep]
 
-        e2 = []
-        if self.cfg.get('e2', {}).get('enabled') and not self.training:
-            Xl, e2 = self.check_redo(X, Xl, M, taps, (b, i, j), keep, l, dt)
+        redo = []
+        if self.cfg.get('redo', {}).get('enabled') and not self.training:
+            Xl, redo = self.check_redo(X, Xl, M, taps, (b, i, j), keep, l, dt)
 
         b, i, j = b[keep], i[keep], j[keep]
-        return Xl, (Xl[b, :, i, j], (b, i, j)), [w[keep] for w in W], e2
+        return Xl, (Xl[b, :, i, j], (b, i, j)), [w[keep] for w in W], redo
 
     def check_redo(self, X, Xl, M, taps, idx, keep, l, dt):
         '''
-        E2: failing blocks are redone from the old level X with each substep count in e2.substeps
+        Redo: failing blocks are redone from the old level X with each substep count in redo.substeps
         (2, then 4); what still fails after the last is accepted.
         -> Xl, counts = [failing blocks after the candidate, after each redo]
         '''
-        e2, B = self.cfg['e2'], self.cfg['refine']['block_size']
+        redo, B = self.cfg['redo'], self.cfg['refine']['block_size']
         b, i, j = idx
-        test = lambda Y: block_fail(taps, Y[b, :, i, j], keep, B, e2['rel'], e2['abs'])
+        test = lambda Y: block_fail(taps, Y[b, :, i, j], keep, B, redo['rel'], redo['abs'])
 
         fail = test(Xl)
         counts = [int(fail.sum())]
-        for n in e2['substeps']:
+        for n in redo['substeps']:
             if not fail.any():
                 break
             Fm = fail_cells(fail, idx, keep, M, B)
@@ -115,11 +117,11 @@ class LSRASA(BTRASA):
         the start and end of its current step, then level_consistency (fine averaged up, coarse filled
         down), so ghost cells and rings see the coarser levels at that time.
         Not conservative at the interfaces (fine values are averaged up, as now).
-        -> X_new, levels, attn (from each level's last step), e2 counts per step
+        -> X_new, levels, attn (from each level's last step), redo counts per step
         '''
         L = len(Xs)
         old, new, start = list(Xs), list(Xs), [0] * L
-        levels, attn, e2 = [None] * L, [None] * L, [[] for _ in range(L)]
+        levels, attn, redo = [None] * L, [None] * L, [[] for _ in range(L)]
         for m in range(2 ** (L - 1)):
             for l in reversed(range(L)):
                 if m % 2 ** l:
@@ -127,15 +129,15 @@ class LSRASA(BTRASA):
                 S = [o + ((m - s) / 2 ** q) * (nw - o) for q, (o, nw, s) in enumerate(zip(old, new, start))]
                 old[l], start[l] = level_consistency(S, Ms, self.gamma)[l], m
                 new[l], levels[l], attn[l], f = self.level_step(old[l], Ms[l], l, 2 ** l * dt, return_attn)
-                e2[l].append(f)
-        return new, levels, attn, e2
+                redo[l].append(f)
+        return new, levels, attn, redo
 
     def forward(self, X0, return_levels=False, return_attn=False, k=1):
         '''
         X0 [B, 4, Nx, Ny] raw primitives (rho, u, v, P), k step in snapshots (dt = k * config dt on L0)
         ->
         dX0 [B, 4, Nx, Ny] over one call: k snapshots, or 2^(M-1) k with subcycling
-        or (dX0, out): out as RASA, plus out['e2'][l] = E2 counts for each step of level l
+        or (dX0, out): out as RASA, plus out['redo'][l] = redo counts for each step of level l
         '''
         L, dt = self.cfg['refine']['n_levels'], k * self.dt0
         sub = self.cfg.get('step', {}).get('subcycle', False)
@@ -144,21 +146,21 @@ class LSRASA(BTRASA):
         Ms = self.masks(Xs, (2 ** (L - 1) if sub else 1) * dt)     # built once, so they cover the whole call
 
         if sub:
-            X_new, levels, attn, e2 = self.subcycle(Xs, Ms, dt, return_attn)
+            X_new, levels, attn, redo = self.subcycle(Xs, Ms, dt, return_attn)
         else:
-            X_new, levels, attn, e2 = [], [], [], []
+            X_new, levels, attn, redo = [], [], [], []
             for l, (X, M) in enumerate(zip(Xs, Ms)):
                 Xl, lev, W, f = self.level_step(X, M, l, dt, return_attn)
                 X_new.append(Xl)
                 levels.append(lev)
                 attn.append(W)
-                e2.append([f])
+                redo.append([f])
 
         Y0 = level_consistency(X_new, Ms, self.gamma)[0]
         dX0 = self.from_model_vars(Y0) - X0_raw
         if not (return_levels or return_attn):
             return dX0
-        out = {'levels': levels, 'masks': Ms, 'e2': e2}
+        out = {'levels': levels, 'masks': Ms, 'redo': redo}
         if return_attn:
             out['attn'] = attn
         return dX0, out

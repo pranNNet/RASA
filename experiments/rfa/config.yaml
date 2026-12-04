@@ -1,4 +1,4 @@
-# RFA model config: experiments/RASA/config.yaml (RPA) with face embed sizes, flux heads and the flux section
+# RFA model config: experiments/rasa/config.yaml (RPA) with face embed sizes, flux heads and the flux section
 
 name: RFA
 type: RFA
@@ -22,19 +22,22 @@ attn:
   N_heads: 4
   N_hidden: 128
 
-stencil_heads:  # flux heads (N_out = 4, payload width 24, set in rfa.py)
+
+stencil_heads:  # flux heads (N_out = 4, payload width 24, set in rfa.py). The network learns the whole flux, like RPA-C
   N_heads: 16
   d_k: 8
   r_max: 2.0
 
-flux:   # conservative update (shared with RFA)
+
+flux:   # conservative update (shared with RPA-C)
+  abs_hidden: 64     # width of the absolute-part MLP (Mach -> 8 sends: along +n, along -n). Starting guess
   fill: minmod       # coarse-to-fine fill: minmod (limited) or bilinear (RASA/RPA upsample)
   rho_min: 1.0e-6    # floor on rho' (model units). Starting guess
   p_min: 1.0e-6      # floor on P' (model units). Starting guess
 
 execution:
-  chunk_size: 32768   # cells per network pass (null = all at once). Starting guess for 8 GB
-  checkpoint: true    # recompute each chunk in backward to save memory (training only)
+  chunk_size: 131072  # cells per network pass (null = all at once). Sized for a 40 GB A100
+  checkpoint: false   # true = recompute each chunk in backward to save memory (slower). Off on 40 GB
 
 physics:
   gamma: 1.4

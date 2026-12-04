@@ -5,8 +5,8 @@ Roll any trained checkpoint (RASA, RPA, BT-RASA, BT-RASA-base, RPA-C, RFA) out f
 an animation: predicted log rho | true log rho | |error| | level map (0 = L0, 1 = L1, 2 = L2).
 
 Run from rasa/:
-  python -m evaluation.animate_rollout --model ./experiments/BT-RASA/config.yaml \
-      --ckpt checkpoints/BT-RASA/stage3_best.pt --sample 0 --steps 100 --out rollout.gif
+  python -m evaluation.animate_rollout --model ./experiments/bt_rasa/config.yaml \
+      --ckpt checkpoints/BT-RASA/stage3_best.pt --sample 0 --steps 100 --out rollout.mp4
 --sample is the index inside the test split (0 = first test sample). Use .mp4 for --out if ffmpeg is installed.
 '''
 import matplotlib
@@ -24,14 +24,14 @@ def rollout(model, X0, steps):
     Each step: X <- X + model(X). The level map of frame k is the one the model used to step from k.
     '''
     import torch
-    X = torch.from_numpy(X0)[None]
+    X = torch.from_numpy(X0)[None].to(next(model.parameters()).device)
     pred, levels = [X0], []
     with torch.no_grad():
         for _ in range(steps):
             dX, out = model(X, return_levels=True)
             levels.append(level_map(out['masks'], X.shape[-1]))
             X = X + dX
-            pred.append(X[0].numpy())
+            pred.append(X[0].cpu().numpy())
         levels.append(level_map(model(X, return_levels=True)[1]['masks'], X.shape[-1]))
     return np.stack(pred), np.stack(levels)
 
@@ -95,7 +95,7 @@ if __name__ == '__main__':
     from evaluation.evaluate import load_model
 
     p = argparse.ArgumentParser()
-    p.add_argument('--model', default='./experiments/bt_rasa/config.yaml')
+    p.add_argument('--model', default='./experiments/BT-RASA/config.yaml')
     p.add_argument('--data', default='./experiments/rasa/dataset_config.yaml')
     p.add_argument('--ckpt', required=True)
     p.add_argument('--sample', type=int, default=0, help='index inside the test split')
@@ -106,7 +106,8 @@ if __name__ == '__main__':
     args = p.parse_args()
 
     model_cfg, data_cfg = load_config(args.model), load_config(args.data)
-    model = load_model(model_cfg, 'cpu', args.ckpt)   # class from the config's type
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    model = load_model(model_cfg, device, args.ckpt)   # class from the config's type
     model.eval()
 
     import h5py

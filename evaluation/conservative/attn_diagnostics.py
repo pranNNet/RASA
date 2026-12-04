@@ -2,8 +2,7 @@
 conservative/attn_diagnostics.py
 
 evaluation/attn_diagnostics.py extended to the conservative models RPA-C and RFA. Same questions, the same figures
-(drawn by its make_figures) and the same numbers; only what the flux models force is changed, plus the Rusanov
-flux alone as a reference (no network: the heads' effect is the difference). One model step per test frame.
+(drawn by its make_figures) and the same numbers; only what the flux models force is changed. One model step per test frame.
 Assumes inviscid Euler data: there is no physical smoothing, so any smoothing the model does is numerics.
 
 These models output face fluxes, not cell values. A cell's update uses its 4 faces, and each face reads the
@@ -12,10 +11,10 @@ its update with respect to the 49 window cells. Measured in smooth cells whose 4
 own level. Attention queries: RPA-C cells (17 taps), RFA faces (18 face taps).
 
 Figures (see evaluation/attn_diagnostics.py for each): h1_transport, h1_pressure_force, h1_damping,
-h1_sound_speed, h1_dispersion (with the Rusanov flux alone), h1_direct, h1_direct_slopes, h2_scaling,
+h1_sound_speed, h1_dispersion, h1_direct, h1_direct_slopes, h2_scaling,
 h2_selectivity, h2_selfsim (7 x 7 window), h3_roles. No h3_terms: the flux heads are not split per Euler term.
 
-Run from rasa/:  python -m evaluation.conservative.attn_diagnostics --config evaluation/configs/conservative/attn_diag_c.yaml --model experiments/RPAC/config.yaml
+Run from rasa/:  python -m evaluation.conservative.attn_diagnostics --config evaluation/configs/conservative/attn_diag_c.yaml --model experiments/rpac/config.yaml
 '''
 import os
 
@@ -32,11 +31,9 @@ from evaluation.attn_diagnostics import (TYPES, head_groups, canonical, to_canon
 from evaluation.attn_diagnostics import stencil_numbers as stencil_numbers_17
 from model.consistency import build_levels, pool_mask
 from model.stencil import CENTER, OFFSETS, gather_stencil
-from model.flux.rusanov import conserved
+from model.flux.physics import conserved
 from model.flux.positivity import floor_to_model
-from model.rpac.rpac import base_sends
 from model.rfa.face_stencil import CELLS, FACE_OFFSETS, gather_faces, swap
-from model.rfa.payload import payload as face_payload
 
 # 7 x 7 window around a cell, (x, y) = (row, column) offsets in level cells
 WIN = torch.tensor([(di, dj) for di in range(-3, 4) for dj in range(-3, 4)])     # [49, 2]
@@ -157,37 +154,36 @@ def targeted_faces(Xs, n_per, high, low, rng):
     return out
 
 # ------------------------------------------------ effective stencil ------------------------------------------------
-def window_faces(model, win, l, base=False):
+def window_faces(model, win, l):
     '''win [Q, 49, 4] -> fluxes through the cell's E, W, N, S faces, each [Q, 4] in the x, y frame.
-    base: Rusanov only (no network).
     RPA-C: face = what one side sends minus what the other sends back (DIRS order E, W, N, S).
     RFA: the network's face flux, y-faces in the swapped frame and swapped back.'''
     Q = len(win)
     if is_face(model):
         t = win[:, FACE_IDX]                                             # [Q, 4, 18, 4]
         t = torch.cat([t[:, :2], t[:, 2:][..., UV]], 1).transpose(0, 1).reshape(4 * Q, 18, 4)
-        f = (face_payload(t, model.gamma)[1] if base else model.local_update(t, l)[0]).view(4, Q, 4)
+        f = model.local_update(t, l)[0].view(4, Q, 4)
         return f[0], f[1], f[2][:, UV], f[3][:, UV]
     t = win[:, NB_IDX].transpose(0, 1).reshape(5 * Q, 17, 4)            # cell, E, W, N, S neighbours
-    S = (base_sends(t, model.gamma) if base else model.local_update(t, l)[0]).view(5, Q, 4, 4)
+    S = model.local_update(t, l)[0].view(5, Q, 4, 4)
     c, e, w, n, s = S
     return c[:, 0] - e[:, 1], w[:, 0] - c[:, 1], c[:, 2] - n[:, 3], s[:, 2] - c[:, 3]
 
-def window_update(model, win, l, base=False):
+def window_update(model, win, l):
     '''win [Q, 49, 4] model variables -> x_new [Q, 4]: the model's own update and floor of the centre cell,
     Q_new = Q - (a_inf dt / s) (F_E - F_W + F_N - F_S), as update_cells in flux/update.py'''
-    E, W, N, S = window_faces(model, win, l, base)
+    E, W, N, S = window_faces(model, win, l)
     dx, dt = spacing(model)
     k = model.a_inf * dt / (2 ** l * dx)
     U = conserved(win[:, WC], model.gamma) - k * (E - W + N - S)
     return floor_to_model(U, model.gamma, model.cfg['flux']['rho_min'], model.cfg['flux']['p_min'])[0]
 
-def effective_stencil(model, win, l, base=False):
+def effective_stencil(model, win, l):
     '''win [Q, 49, 4] model variables -> J [Q, 4, 49, 4] = d x_new[q, a] / d win[q, k, b].
     Each cell's update only depends on its own window, so one backward pass per output variable is enough.'''
     with torch.enable_grad():
         t = win.detach().clone().requires_grad_(True)
-        x = window_update(model, t, l, base)
+        x = window_update(model, t, l)
         J = [torch.autograd.grad(x[:, a].sum(), t, retain_graph=a < 3)[0] for a in range(4)]
     return torch.stack(J, 1)
 
@@ -220,8 +216,7 @@ def scaling_sums(model, win, l, L, kinds):
 # ------------------------------------------------ run ------------------------------------------------
 @torch.no_grad()
 def run(model, frames, cfg, ev, full=True, ko_groups=None):
-    '''-> dict of numpy arrays with the keys of attn_diagnostics.run (its make_figures draws them), plus base_*:
-    the cell numbers of the Rusanov flux alone on the same cells. full=False: only the level dependence (used for
+    '''-> dict of numpy arrays with the keys of attn_diagnostics.run (its make_figures draws them). full=False: only the level dependence (used for
     the untrained reference). ko_groups: {label: flat head indices} switched off together for H3'''
     ko_groups = ko_groups or {}
     L = model.cfg['refine']['n_levels']
@@ -230,7 +225,7 @@ def run(model, frames, cfg, ev, full=True, ko_groups=None):
     R, g, sc = ev['score_res'], model.gamma, model.cfg['physics']['scale']
     dx = spacing(model)[0]
     rng = np.random.default_rng(cfg['seed'])
-    cells, base, direct = [], [], []
+    cells, direct = [], []
     pf = {k: [] for k in ['level_dependence', 'selectivity', 'importance', 'physics', 'damping', 'sound']}
     gk = {k: [] for k in ['importance', 'physics', 'damping', 'sound']}    # group knockouts [frames, groups]
     pat = {'smooth': []}
@@ -240,7 +235,7 @@ def run(model, frames, cfg, ev, full=True, ko_groups=None):
     for fi, (n, f, X, true_next) in enumerate(frames):
         Xs, Ms = levels_and_masks(model, X)
         covs = covered(Ms)
-        ld, ld_n, sel, sel_n, on, rus, off = np.zeros(K), 0, np.zeros(K), 0, [], [], [[] for _ in range(K)]
+        ld, ld_n, sel, sel_n, on, off = np.zeros(K), 0, np.zeros(K), 0, [], [[] for _ in range(K)]
         off_g = [[] for _ in ko_groups]
         for l in range(L):
             # H2: attention change when the query is told another level
@@ -272,14 +267,12 @@ def run(model, frames, cfg, ev, full=True, ko_groups=None):
             sc_num[l] += n_
             sc_den[l] += d_
 
-            # H1 / H3: effective stencil of smooth cells, with all heads, Rusanov alone and with each head off
+            # H1 / H3: effective stencil of smooth cells, with all heads and with each head off
             if not sm.any():
                 continue
             ws = win[sm]
             J0 = effective_stencil(model, ws, l)
             on.append({**stencil_numbers(J0, ws, l, model), 'level': np.full(len(ws), l), 'frame': np.full(len(ws), fi)})
-            rus.append({**stencil_numbers(effective_stencil(model, ws, l, base=True), ws, l, model),
-                        'level': np.full(len(ws), l)})
             for k in range(K):
                 with head_off(model, k):
                     off[k].append(stencil_numbers(effective_stencil(model, ws, l), ws, l, model))
@@ -313,7 +306,6 @@ def run(model, frames, cfg, ev, full=True, ko_groups=None):
         if on:
             d = _cat(on)
             cells.append(d)
-            base.append(_cat(rus))
             e_on, s_on, c_on = physics_error(d), damping(d), np.nanmedian(d['sound_ratio'])
             # what the head adds = with all heads - with the head off (damping in upwind units, per cell)
             for res, o in [(pf, off), (gk, off_g)]:
@@ -361,7 +353,6 @@ def run(model, frames, cfg, ev, full=True, ko_groups=None):
         r.update({f'gk_{k}': np.array(v) for k, v in gk.items()})
     if full:
         r.update({f'cell_{k}': v for k, v in (_cat(cells) if cells else {}).items()})
-        r.update({f'base_{k}': v for k, v in (_cat(base) if base else {}).items()})
         with np.errstate(invalid='ignore', divide='ignore'):
             r['scaling_slope'] = sc_num / sc_den                       # [from, run as, smooth|shock, var]
         r['scaling_den'] = sc_den
@@ -378,7 +369,7 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser()
     p.add_argument('--config', default='evaluation/configs/conservative/attn_diag_c.yaml')
     p.add_argument('--model', default=None, help='model config, overrides the one in --config '
-                                                 '(experiments/RPAC/config.yaml or experiments/RFA/config.yaml)')
+                                                 '(experiments/rpac/config.yaml or experiments/rfa/config.yaml)')
     args = p.parse_args()
 
     cfg = load_config(args.config)
@@ -393,9 +384,5 @@ if __name__ == '__main__':
     os.makedirs(out, exist_ok=True)
     np.savez(os.path.join(out, 'hypotheses.npz'), **r)
 
-    ref = None
-    if cfg['untrained_reference']:   # same architecture, fresh random weights: "learned nothing"
-        torch.manual_seed(cfg['seed'])
-        ref = run(type(model)(model_cfg).to(device).eval(), iter_frames(cfg, data_cfg, Nx, device), cfg, ev, full=False)
-    make_figures(r, out, cfg, ref)
+    make_figures(r, out, cfg)
     print('saved to', out)

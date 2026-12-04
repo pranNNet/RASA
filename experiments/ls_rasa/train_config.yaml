@@ -1,4 +1,4 @@
-# LS-RASA and LS-RASA-C training config. Same as experiments/RASA/train_config.yaml except
+# LS-RASA training config. Same as experiments/rasa/train_config.yaml except
 # k_max per stage (variable step), loss.inv_k_weight and the pushforward lengths. All values are guesses.
 # A window holds K_max * k_max frames (x 4 with subcycling), so samples need at least that many snapshots + 1.
 

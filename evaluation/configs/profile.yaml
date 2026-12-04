@@ -5,8 +5,8 @@ n_warm: 3
 n_rep: 10
 backward: true              # also time forward + backward of one step (training cost)
 execution:                  # set on every model, overriding its own config
-  chunk_size: 32768
-  checkpoint: true          # only matters for backward
+  chunk_size: 131072
+  checkpoint: false          # only matters for backward
 out: results/profile.yaml
 
 # part label -> names timed inside one step. A name is a submodule, a method or 'Module.method' of the
@@ -19,7 +19,7 @@ parts:
   gather: [gather, gather_stencil, gather_tiles, gather_e7, gather_faces]   # tile gather for BT/LS
   masks: [masks, refinement_masks]
   levels: [build_levels, level_consistency]   # building the levels, then level consistency
-  flux: [base_sends, with_edges, update_cells, edge_change]   # conservative models only
+  flux: [with_edges, update_cells, edge_change]   # conservative models only
   reflux: [reflux]
 
 models:
@@ -29,5 +29,4 @@ models:
   - {label: RFA, config: experiments/rfa/config.yaml}
   - {label: BT-RASA, config: experiments/bt_rasa/config.yaml}
   - {label: BT-RASA-base, config: experiments/bt_rasa_base/config.yaml}
-  # - {label: LS-RASA, config: experiments/ls_rasa/config.yaml}
-  # - {label: LS-RASA-C, config: experiments/ls_rasa_c/config.yaml}
+  - {label: LS-RASA, config: experiments/ls_rasa/config.yaml}
