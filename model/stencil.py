@@ -86,19 +86,20 @@ RING8 = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
 RING_SPACING = (2, 4, 8)
 # 33 taps: own-level 3 x 3 (same order as OFFSETS[:9], so CENTER = 4 and rpac.DIRS still apply),
 # then rings of 8 at 2, 4, 8 cells, in units of the level's spacing s
-RING_OFFSETS = torch.tensor(OFFSETS[:9].tolist() + [(D * a, D * b) for D in RING_SPACING for a, b in RING8])
+RING_OFFSETS = torch.tensor(OFFSETS[:9].tolist() + [(D * a, D * b) for D in RING_SPACING for a, b in RING8])   # LS-RASA default (ring_offsets())
 
 
-def gather_rings(X, M, B=None, pad=1, rings='averaged', gamma=1.4):
+def gather_rings(X, M, B=None, pad=1, rings='averaged', gamma=1.4, spacing=RING_SPACING, own=9):
     '''
     X [Bt, C, n, n] one level (model variables), M [Bt, n, n] bool,
     B block size (tiles as gather_tiles) or None (per cell, as gather_stencil)
+    spacing: ring distances in units of the level's spacing (powers of 2), own: own-level taps kept (9 or 17)
     ->
-    taps [Q, 33, C], (b, i, j) each [Q], keep [Q] bool (None if B is None)
+    taps [Q, own + 8 * len(spacing), C], (b, i, j) each [Q], keep [Q] bool (None if B is None)
 
-    - taps 0-8: the cell's own-level 3 x 3
-    - taps 9-32: rings of 8 at 2s, 4s, 8s.
-        'averaged': the level averaged by 2, 4, 8 (conserved averaging, as build_levels = context
+    - taps 0 to own-1: the cell's own-level taps (OFFSETS order: 3 x 3, then the distance-2 taps)
+    - then rings of 8 at each spacing D (default 2s, 4s, 8s: 33 taps).
+        'averaged': the level averaged by D (conserved averaging, as build_levels = context
                     arrays l+1 to l+3), bilinear-interpolated to the exact tap point
         'dilated':  own-level cell at that offset (comparison with averaged rings)
     - domain edges: replicate. Bilinear with align_corners=False holds the edge value past the last
@@ -111,11 +112,17 @@ def gather_rings(X, M, B=None, pad=1, rings='averaged', gamma=1.4):
     else:
         (taps, (b, i, j)), keep = gather_stencil(X, M), None
 
-    ctx = build_levels(X, len(RING_SPACING) + 1, gamma) if rings == 'averaged' else None
-    out = [taps[:, :9]]
-    for r, D in enumerate(RING_SPACING, start=1):
+    # context array r = the level averaged by 2^r
+    ctx = build_levels(X, max(spacing).bit_length(), gamma) if rings == 'averaged' and spacing else None
+    out = [taps[:, :own]]
+    for D in spacing:
         # value of the ring source at every cell centre of this level, [Bt, C, n, n]
-        U = X if ctx is None else F.interpolate(ctx[r], scale_factor=D, mode='bilinear', align_corners=False)
+        U = X if ctx is None else F.interpolate(ctx[D.bit_length() - 1], scale_factor=D, mode='bilinear', align_corners=False)
         Up = F.pad(U, (D, D, D, D), mode='replicate')
         out.append(torch.stack([Up[b, :, i + D + D * a, j + D + D * c] for a, c in RING8], dim=1))   # [Q, 8, C]
     return torch.cat(out, dim=1), (b, i, j), keep
+
+
+def ring_offsets(spacing=RING_SPACING, own=9):
+    '''tap offsets [own + 8 * len(spacing), 2] of gather_rings, in units of the level's spacing'''
+    return torch.tensor(OFFSETS[:own].tolist() + [(D * a, D * b) for D in spacing for a, b in RING8])

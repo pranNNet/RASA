@@ -8,18 +8,22 @@ Narrow tap tokens + folded router. Same job as model/attention.py's CrossAttenti
     score_k = (W_K^T q) . psi_k + q . P_k        (key bias dropped: same for every tap)
     sum_k a_k (W_V psi_k + b_V) = W_V (sum_k a_k psi_k) + b_V
 - P: learned position embedding per layer, head and tap index, starts at zero
+StandardRouter (ablation, attn.router: standard): psi lifted to d_model by a linear map,
+then model/attention.py's CrossAttention (tap LayerNorm, no position embedding).
 '''
 import torch
 import torch.nn as nn
 
+from model.attention import CrossAttention
+
 class TapLift(nn.Module):
-    def __init__(self, N_tap=6, N_lift=32, F=16):
+    def __init__(self, N_tap=6, N_lift=32, F=16, layer_norm=True):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(N_tap, N_lift),
             nn.GELU(),
             nn.Linear(N_lift, F),
-            nn.LayerNorm(F)
+            nn.LayerNorm(F) if layer_norm else nn.Identity()    # ablation: tap_lift.layer_norm false
         )
 
     def forward(self, feat):
@@ -93,3 +97,15 @@ class FoldedRouter(nn.Module):
         if return_attn:
             return Eq, weights
         return Eq
+
+class StandardRouter(nn.Module):
+    def __init__(self, d_model, N_layers, N_heads, N_hidden, F):
+        super().__init__()
+        self.proj = nn.Linear(F, d_model)
+        self.attn = CrossAttention(d_model, N_layers, N_heads, N_hidden)
+
+    def forward(self, Eq, psi, return_attn=False):
+        '''
+        same call as FoldedRouter: Eq [Q, d], psi [Q, K, F] -> h [Q, d] (and a list of [Q, H, K])
+        '''
+        return self.attn(Eq, self.proj(psi), return_attn=return_attn)

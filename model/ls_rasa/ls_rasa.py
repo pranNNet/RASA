@@ -9,16 +9,19 @@ LS-RASA: BT-RASA with
 - redo: per-block check and redo with substeps (inference only, redo.enabled)
 - per-block subcycling (step.subcycle): level l steps 2^l dt, so one call covers 2^(M-1) k snapshots
 Payload, encoder, tap lift, folded router, stencil heads, tiles and level consistency are BT-RASA's.
+Ring x step ablation switches (defaults = the trained LS-RASA):
+  stencil.ring_spacing   rings of 8 taps at these spacings (default [2, 4, 8]; [] = no rings)
+  stencil.own_taps       own-level taps, 9 (3 x 3) or 17 (BT-RASA's stencil). Default 9
+  step.grow_masks        grow refined regions by the Courant number (default true)
 '''
 import math
 
 import torch
-import torch.nn as nn
 
 from model.bt_rasa.bt_rasa import BTRASA
 from model.consistency import build_levels, level_consistency
 from model.refinement import refinement_masks
-from model.stencil import RING_OFFSETS, gather_rings
+from model.stencil import RING_SPACING, gather_rings, ring_offsets
 from model.ls_rasa.check_redo import block_fail, fail_cells
 
 
@@ -34,23 +37,23 @@ class LSRASA(BTRASA):
         super().build_network(cfg)
         dom = cfg['physics']['domain']
         self.dt0, self.dx = dom['dt'], dom['Lx'] / dom['Nx']
-        self.rings = (cfg.get('stencil') or {}).get('rings', 'averaged')
-
-        K = len(RING_OFFSETS)
-        self.Encoder.offsets = RING_OFFSETS.float()     # [33, 2]
-        self.Heads.offsets = RING_OFFSETS.float()
-        for layer in self.Router.layers:
-            layer.P = nn.Parameter(torch.zeros(layer.H, K, layer.d_h))
+        st = cfg.get('stencil') or {}
+        self.rings = st.get('rings', 'averaged')
+        self.spacing = tuple(st.get('ring_spacing', RING_SPACING))
+        self.own_taps = st.get('own_taps', 9)
+        self.set_taps(ring_offsets(self.spacing, self.own_taps))     # [33, 2] by default
 
     def gather(self, X, M):
-        '''ring-stencil tiles: taps [Q, 33, 4], (b, i, j), keep'''
+        '''ring-stencil tiles: taps [Q, K, 4] (K = 33 by default), (b, i, j), keep'''
         return gather_rings(X, M, self.cfg['refine']['block_size'],
                          pad=self.cfg.get('execution', {}).get('block_pad', 1),
-                         rings=self.rings, gamma=self.gamma)
+                         rings=self.rings, gamma=self.gamma, spacing=self.spacing, own=self.own_taps)
 
     def masks(self, Xs, dt):
-        '''block masks; level l's refined region grown by ceil(max Courant number over dt) cells of l'''
+        '''block masks; level l's refined region grown by ceil(max Courant number over dt) cells of l (unless step.grow_masks false)'''
         r = self.cfg['refine']
+        if not self.cfg.get('step', {}).get('grow_masks', True):    # ablation: BT-RASA's masks
+            return refinement_masks(Xs, r['tol'], r['dilation'], B=r['block_size'])
         extra = [math.ceil(float(courant(X, l, dt, self.a_inf, self.dx).max())) for l, X in enumerate(Xs)]
         return refinement_masks(Xs, r['tol'], r['dilation'], B=r['block_size'], extra=extra)
 

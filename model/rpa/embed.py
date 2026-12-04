@@ -5,6 +5,7 @@ router tokens. Same as v1's model/embed.py, except:
 - tap diffs are dR from the payload (u, v divided by the local c_i, not a_inf)
 - query uses the Mach vector instead of the absolute centre state (keeps Euler scaling exact)
 - also returns the tap features, which the wave heads use as keys
+- level_input False (BT-RASA ablation): the level index is left out of the query (N_query 3)
 '''
 import torch
 import torch.nn as nn
@@ -13,8 +14,9 @@ from model.stencil import OFFSETS, CENTER
 
 class Encoder(nn.Module):
     def __init__(self, N_tap, N_query, d_model,
-                 dt, dx, a_inf):
+                 dt, dx, a_inf, level_input=True):
         super().__init__()
+        self.level_input = level_input
 
         # a_inf: reference sound speed = velocity scale of the model variables
         self.a_inf, self.dt, self.dx = a_inf, dt, dx
@@ -63,6 +65,7 @@ class Encoder(nn.Module):
         #level index
         lvl = torch.full_like(cfl, float(l)) # [Q]
 
-        query_feat = torch.cat([mach, lvl[:, None], cfl[:, None]], dim=-1)   # [Q, 4]
+        query_feat = torch.cat([mach, lvl[:, None], cfl[:, None]] if self.level_input
+                               else [mach, cfl[:, None]], dim=-1)   # [Q, 4] (or [Q, 3] without the level)
         query_embed = self.proj_query(query_feat)
         return query_embed, tap_embed, tap_feat
