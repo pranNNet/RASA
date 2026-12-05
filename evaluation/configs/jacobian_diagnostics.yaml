@@ -1,0 +1,49 @@
+# Jacobian diagnostics config (evaluation/jacobian_diagnostics.py), layer 3: any model with local_update (RASA, RPA,
+# BT-RASA and its ablations, BT-RASA-base, LS-RASA); the full-map tools (coupling, amplitude, monitor) run on any model.
+# Conservative models: configs/conservative/attn_diag_c.yaml.
+model: experiments/bt_rasa/config.yaml   # or pass --model. Weights from <model_save_dir>/model.pt (or --weights <file>)
+data: experiments/rasa/dataset_config.yaml
+eval: evaluation/configs/eval_config.yaml   # shock.threshold
+split: test
+samples: 3                       # first n samples of the split
+frames: [30, 60, 90]             # start frames per sample (each needs the next frame as truth)
+seed: 0
+
+n_cells: 1000        # query cells sampled per level per frame (also the chunk size of checkerboard_map)
+smooth_max: 0.02     # smooth cell: per-cell |grad log rho| and |grad log P| both below this
+uniform_max: 1.0e-6  # shock_lean: smooth cells also need |grad log P| above this (free stream left out)
+cloud: false         # direct / transport / pressure_force: draw the cells as a faint grey histogram behind the fit lines
+n_boot: 1000         # resamples of the frames for the 90% intervals (damping.png)
+ci: 0.9
+data_damping_L0: {sound: 0.11, slow: 0.14}   # damping.png marker: the data's own damping at L0 (best linear one-step predictor; upwind units). null = no marker
+interface_bins: [0.5, 1.5, 2.5, 4.5, 8.5, 1.0e+9]   # damping_vs_interface: distance bins (level cells)
+
+linear_check:        # linear_check.png: J's prediction vs the model's actual change. null = skip
+  scales: [0.25, 1, 4]   # delta = the cell's real one-step change (next true frame - now) times each of these
+
+checkerboard_map:    # checkerboard_map.png: checkerboard growth of every query cell. null = skip
+  samples: [146, 149]  # dataset sample indices (not positions in the split)
+  frames: [60]
+
+coupling:            # coupling.png: a cos mode in log P' through the full one-step map (JVP), on the frames above. null = skip
+  modes: [[4, 0], [8, 8], [16, 0], [32, 0], [64, 0]]   # cycles per domain (x, y), even numbers
+
+solver_reference:    # solver_reference.png / provenance.png. null = skip
+  files: [null, null, null]   # per level: saved solver run of single Fourier modes on that level's grid (npz, see solver_wave_matrix)
+  alpha_min: 0.01    # provenance shown only where the solver's damping per step or |sound speed ratio - 1| exceeds this
+
+amplitude:           # amplitude.png: plane sound wave along x through the full model, one step. null = skip
+  state: null                   # uniform raw state [rho, u, v, P]; null = rho_inf, 0, 0, P_inf of the model's physics.scale
+  cycles: 8                     # per domain
+  amps: [1.0e-4, 1.0e-3, 1.0e-2, 3.0e-2, 0.1]   # in log P'
+
+monitor:             # amplification_monitor.png: along a rollout from frame 0. null = skip
+  samples: 2         # first n samples of the split
+  steps: 100
+  every: 10          # measured every this many steps
+  n_iter: 10         # power iterations for the top singular value
+  block: 16          # finest cells per block side, checkerboard growth
+  bands: [1, 3, 10, 32]   # band edges (cycles per region) as eval_config spectrum.bands; the last band is used
+  region: null       # spectrum region [x0, x1, y0, y1] as fractions (null = whole domain)
+
+out_dir: results/jacobian/   # results go to out_dir/<model name>/

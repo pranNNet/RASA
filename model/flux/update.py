@@ -1,8 +1,9 @@
 '''
 update.py
 
-Shared step after the network for RPA-C and RFA: domain-edge faces, refluxing,
-the conservative update and the floor. conservative_forward is the forward pass both call.
+Shared step after the network for RPA-C, RFA and BT-RASA-C: domain-edge faces, refluxing,
+the theta limiter (flux.limiter: theta), the conservative update and the floor.
+conservative_forward is the forward pass all three call.
 
 Face arrays on a level with n x n cells:
   Fx [B, 4, n+1, n]: Fx[:, :, k, j] is the face between rows k-1 and k (k = 0 and n are domain edges)
@@ -13,7 +14,7 @@ import torch.nn.functional as F
 
 from model.consistency import build_levels, level_consistency, pool_mask, to_conservative
 from model.refinement import refinement_masks
-from model.flux.positivity import floor_to_model
+from model.flux.positivity import floor_to_model, theta_limit
 
 
 def with_edges(Fx_int, Fy_int, edges):
@@ -26,6 +27,17 @@ def with_edges(Fx_int, Fy_int, edges):
     return torch.cat([x_lo, Fx_int, x_hi], dim=2), torch.cat([y_lo, Fy_int, y_hi], dim=3)
 
 
+def covered_faces(cov):
+    '''
+    cov [B, n, n] bool cells covered by the finer level
+    -> mx [B, n+1, n], my [B, n, n+1] bool: faces touching a covered cell (the faces reflux replaces)
+    '''
+    c = cov.float()
+    cx = F.pad(c, (0, 0, 1, 1))                                       # [B, n+2, n]
+    cy = F.pad(c, (1, 1))                                             # [B, n, n+2]
+    return (cx[:, :-1] + cx[:, 1:]) > 0, (cy[..., :-1] + cy[..., 1:]) > 0
+
+
 def reflux(Fx, Fy, Fx_fine, Fy_fine, cov):
     '''
     Coarse faces next to a cell covered by the finer level take the mean of the two fine faces under them.
@@ -35,11 +47,7 @@ def reflux(Fx, Fy, Fx_fine, Fy_fine, cov):
     Rx = (Fx_fine[:, :, ::2, 0::2] + Fx_fine[:, :, ::2, 1::2]) / 2     # [B, 4, n+1, n]
     Ry = (Fy_fine[:, :, 0::2, ::2] + Fy_fine[:, :, 1::2, ::2]) / 2     # [B, 4, n, n+1]
 
-    c = cov.float()
-    cx = F.pad(c, (0, 0, 1, 1))                                       # [B, n+2, n]
-    cy = F.pad(c, (1, 1))                                             # [B, n, n+2]
-    mx = (cx[:, :-1] + cx[:, 1:]) > 0                                 # face touches a covered cell
-    my = (cy[..., :-1] + cy[..., 1:]) > 0
+    mx, my = covered_faces(cov)
     return torch.where(mx[:, None], Rx, Fx), torch.where(my[:, None], Ry, Fy)
 
 
@@ -70,7 +78,8 @@ def edge_change(Fx, Fy, M, k):
 
 def conservative_forward(model, X0_raw, level_faces, return_levels=False, return_attn=False):
     '''
-    Same inputs and outputs as RASA.forward, plus out['floor'] = floored cells per level and
+    Same inputs and outputs as RASA.forward, plus out['floor'] = floored cells per level,
+    out['theta'] = faces with theta < 1 per level (only with flux.limiter: theta) and
     out['edge'] [B, 4] = change of the mean (over L0 cells) scaled conserved values that came through
     the domain edges this step (for the conservation check in evaluation).
     level_faces(X, M, cov, l, return_attn) -> interior Fx_int, Fy_int, attention list, edge faces (as with_edges)
@@ -82,9 +91,10 @@ def conservative_forward(model, X0_raw, level_faces, return_levels=False, return
 
     X0 = model.to_model_vars(X0_raw)
     Xs = build_levels(X0, cfg['refine']['n_levels'], gamma)
-    Ms = refinement_masks(levels=Xs, tol=cfg['refine']['tol'], w=cfg['refine']['dilation'])
+    Ms = refinement_masks(levels=Xs, tol=cfg['refine']['tol'], w=cfg['refine']['dilation'],
+                          B=cfg['refine'].get('block_size'))     # BT-RASA-C: block masks; RPA-C, RFA: None
 
-    X_new, levels, attn, floor = [], [], [], []
+    X_new, levels, attn, floor, theta = [], [], [], [], []
     edge = X0.new_zeros(X0.shape[0], 4)
     cov = torch.zeros_like(Ms[0])
     for l, (X, M) in enumerate(zip(Xs, Ms)):
@@ -95,9 +105,13 @@ def conservative_forward(model, X0_raw, level_faces, return_levels=False, return
         Fx, Fy = with_edges(Fx_int, Fy_int, edges)
         if l > 0:
             Fx, Fy = reflux(Fx, Fy, Fx_f, Fy_f, cov)
-        Fx_f, Fy_f = Fx, Fy
 
         k = model.a_inf * dom['dt'] / (2**l * dx)
+        if fcfg.get('limiter') == 'theta':     # refluxed faces were limited on the finer level and stay as they are
+            Fx, Fy, n_t = theta_limit(to_conservative(X, gamma), Fx, Fy, M, covered_faces(cov), k, gamma,
+                                      fcfg['theta_eps'])
+            theta.append(n_t)
+        Fx_f, Fy_f = Fx, Fy
         x_new, (b, i, j), n = update_cells(X, Fx, Fy, M, k, gamma, fcfg['rho_min'], fcfg['p_min'])
         edge = edge + 4**l * edge_change(Fx, Fy, M, k) / dom['Nx']**2   # a level-l cell = 4^l L0 cells
         Xl = X.clone()
@@ -113,6 +127,8 @@ def conservative_forward(model, X0_raw, level_faces, return_levels=False, return
     if not (return_levels or return_attn):
         return dX0
     out = {'levels': levels, 'masks': Ms, 'floor': floor, 'edge': edge}
+    if fcfg.get('limiter') == 'theta':
+        out['theta'] = theta
     if return_attn:
         out['attn'] = attn
     return dX0, out

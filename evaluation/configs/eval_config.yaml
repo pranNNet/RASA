@@ -1,16 +1,18 @@
 # Evaluation config for every model family (evaluation/evaluate.py, plot_eval.py). Weights come from <model_save_dir>/model.pt of each model config.
 
-data: experiments/rasa/dataset_config.yaml   # sample_dir, split, gamma, step_stride (truth is read at full res)
+data: experiments/rasa/dataset_config.yaml   # sample_dir, split, gamma, step_stride (truth is read at full res). Another test set: --data
 split: test
-steps: 120          # rollout steps from frame 0
-score_res: 128      # prediction and truth are box-averaged to this before scoring
+steps: 120          # rollout length in snapshots from frame 0
+score_res: 128      # prediction and truth are box-averaged to this before scoring (an entry can override it)
+corr_threshold: 0.8 # corr_time: first snapshot where the Pearson correlation drops below this (PDE-Refiner uses 0.8 / 0.9)
 shock:
   threshold: 0.1    # shock cell: per-cell |grad log P| above this
   band: 2           # shock band = true shock cells grown by this many cells
 spectrum:           # density-weighted kinetic energy spectrum, pred vs true, on the model grid (Nx). Remove to skip
   steps: [30, 60, 120]
   region: [0.25, 0.75, 0.25, 0.75]   # [x0, x1, y0, y1] fractions of the domain, square (centre: the roll-ups); null = whole domain
-out_dir: results/   # one <label>.npz per model
+  bands: [1, 3, 10, 32]              # band_energy edges in cycles per region (log-spaced: large, medium, small scales). null = skip
+out_dir: results/   # one <label>.npz per model (another test set: results/<dataset folder name>/)
 
 models:             # by family; pick families with --families (default: all). Comment out models without a model.pt yet
   rasa_v1:          # RASA v1.1
@@ -19,6 +21,20 @@ models:             # by family; pick families with --families (default: all). C
   bt_rasa:
     - {label: BT-RASA, config: experiments/bt_rasa/config.yaml}
     - {label: BT-RASA-base, config: experiments/bt_rasa_base/config.yaml}
+  bt_rasa_ablations:   # BT-RASA seeds (BT-RASA itself is seed 0) and the trained ablations
+    - {label: BT-RASA-seed1, config: experiments/seeds/bt_rasa_seed1/config.yaml}
+    - {label: BT-RASA-seed2, config: experiments/seeds/bt_rasa_seed2/config.yaml}
+    - {label: BT-RASA-standard-router, config: experiments/ablations/standard_router/config.yaml}
+    - {label: BT-RASA-no-tap-norm, config: experiments/ablations/no_tap_norm/config.yaml}
+    - {label: BT-RASA-feature-keys, config: experiments/ablations/feature_keys/config.yaml}
+    - {label: BT-RASA-learned-values, config: experiments/ablations/learned_values/config.yaml}
+    - {label: BT-RASA-no-level-input, config: experiments/ablations/no_level_input/config.yaml}
+    - {label: BT-RASA-own-taps-9, config: experiments/ablations/own_taps_9/config.yaml}
   cons_rasa:        # conservative: also scores shock_dist, budget_err, floor
     - {label: RPA-C, config: experiments/rpac/config.yaml}
     - {label: RFA, config: experiments/rfa/config.yaml}
+  # Optional entry keys: k: [1, 2] (models that take a step size), score_res: 64, weights: <file>,
+  # precomputed: <folder of saved solver runs> (see evaluate.py). Example solver references:
+  # solver:
+  #   - {label: WENO 128, precomputed: results/solver/weno_128, config: experiments/bt_rasa/config.yaml}
+  #   - {label: WENO 64, precomputed: results/solver/weno_64, config: experiments/bt_rasa/config.yaml, score_res: 64}

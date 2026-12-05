@@ -1,8 +1,9 @@
 '''
 conservative/attn_diagnostics.py
 
-evaluation/attn_diagnostics.py extended to the conservative models RPA-C and RFA. Same questions, the same figures
-(drawn by its make_figures) and the same numbers; only what the flux models force is changed. One model step per test frame.
+Layers 3 and 4 of the evaluation suite (evaluation/jacobian_diagnostics.py, evaluation/bt_rasa/head_diagnostics.py)
+extended to the conservative models RPA-C and RFA. Same questions, the same figures (drawn by their make_figures) and
+the same numbers; only what the flux models force is changed. One model step per test frame.
 Assumes inviscid Euler data: there is no physical smoothing, so any smoothing the model does is numerics.
 
 These models output face fluxes, not cell values. A cell's update uses its 4 faces, and each face reads the
@@ -10,9 +11,12 @@ cells around it, so a cell depends on a 7 x 7 window of its level. Effective ste
 its update with respect to the 49 window cells. Measured in smooth cells whose 4 faces all come from their
 own level. Attention queries: RPA-C cells (17 taps), RFA faces (18 face taps).
 
-Figures (see evaluation/attn_diagnostics.py for each): h1_transport, h1_pressure_force, h1_damping,
-h1_sound_speed, h1_dispersion, h1_direct, h1_direct_slopes, h2_scaling,
-h2_selectivity, h2_selfsim (7 x 7 window), h3_roles. No h3_terms: the flux heads are not split per Euler term.
+Figures (see the two files above for each): transport, pressure_force, damping, sound_speed, dispersion,
+amplification, direct, direct_slopes, scaling, selectivity, selfsim (7 x 7 window), roles. No terms.png: the flux
+heads are not split per Euler term. Not run here: lean, checkerboard map, coupling, solver reference, amplitude,
+monitor, router ablation, pruning, coarse-level gain, rollout knockouts.
+
+Results: out_dir/<model name>/jacobian.npz (layer 3 and layer 4 keys together).
 
 Run from rasa/:  python -m evaluation.conservative.attn_diagnostics --config evaluation/configs/conservative/attn_diag_c.yaml --model experiments/rpac/config.yaml
 '''
@@ -24,11 +28,15 @@ import torch.nn.functional as F
 
 from preprocess.data import load_config
 from evaluation.evaluate import box_average, model_vars
-from evaluation.attn_diagnostics import (TYPES, head_groups, canonical, to_canonical, tap_grad, targeted_queries,
-                                         levels_and_masks, iter_frames, physics_error, damping, _cat, head_off, heads_off,
-                                         knockout_indices, change_stencil, split_parts, neg_index, selfsim_new, selfsim_add,
-                                         selfsim_result, make_figures)
-from evaluation.attn_diagnostics import stencil_numbers as stencil_numbers_17
+from evaluation.jacobian_diagnostics import (canonical, to_canonical, tap_grad, levels_and_masks, iter_frames,
+                                             physics_error, damping, _cat)
+from evaluation.jacobian_diagnostics import stencil_numbers as stencil_numbers_17
+from evaluation.jacobian_diagnostics import make_figures as jacobian_figures
+from evaluation.bt_rasa.head_diagnostics import (TYPES, head_groups, targeted_queries, head_off, heads_off,
+                                                 knockout_indices, change_stencil, split_parts, neg_index, selfsim_new,
+                                                 selfsim_add, selfsim_result)
+from evaluation.bt_rasa.head_diagnostics import make_figures as head_figures
+from evaluation.bt_rasa.head_diagnostics import untrained_reference, seed_spread
 from model.consistency import build_levels, pool_mask
 from model.stencil import CENTER, OFFSETS, gather_stencil
 from model.flux.physics import conserved
@@ -191,7 +199,7 @@ NEG_WIN = neg_index(WIN)
 
 
 def stencil_numbers(J, win, l, model):
-    '''J [Q, 4, 49, 4], win [Q, 49, 4] at level l -> attn_diagnostics.stencil_numbers on the 7 x 7 window'''
+    '''J [Q, 4, 49, 4], win [Q, 49, 4] at level l -> jacobian_diagnostics.stencil_numbers on the 7 x 7 window'''
     dx, dt = spacing(model)
     return stencil_numbers_17(J, win, l, model, offsets=WIN, center=WC, dx=dx, dt=dt)
 
@@ -216,8 +224,8 @@ def scaling_sums(model, win, l, L, kinds):
 # ------------------------------------------------ run ------------------------------------------------
 @torch.no_grad()
 def run(model, frames, cfg, ev, full=True, ko_groups=None):
-    '''-> dict of numpy arrays with the keys of attn_diagnostics.run (its make_figures draws them). full=False: only the level dependence (used for
-    the untrained reference). ko_groups: {label: flat head indices} switched off together for H3'''
+    '''-> dict of numpy arrays with the keys of jacobian_diagnostics.run and head_diagnostics.run (their make_figures
+    draw them). full=False: only the level dependence and selectivity. ko_groups: {label: flat head indices} switched off together for H3'''
     ko_groups = ko_groups or {}
     L = model.cfg['refine']['n_levels']
     groups = head_groups(model)
@@ -363,6 +371,12 @@ def run(model, frames, cfg, ev, full=True, ko_groups=None):
     return r
 
 
+def make_figures(r, out, cfg):
+    '''layer 3 and layer 4 figures of one results dict'''
+    jacobian_figures(r, out, cfg)
+    head_figures(r, out, cfg)
+
+
 if __name__ == '__main__':
     import argparse
     from evaluation.evaluate import load_model
@@ -380,9 +394,12 @@ if __name__ == '__main__':
     model = load_model(model_cfg, device)
     ko = knockout_indices(model, (cfg.get('knockout_groups') or {}).get(model_cfg['name']))
     r = run(model, iter_frames(cfg, data_cfg, Nx, device), cfg, ev, ko_groups=ko)
+    if cfg.get('untrained_reference'):
+        r.update(untrained_reference(model_cfg, iter_frames(cfg, data_cfg, Nx, device), cfg, ev, device, run))
+    r.update(seed_spread((cfg.get('seed_runs') or {}).get(model_cfg['name'], []), 'jacobian.npz'))
     out = os.path.join(cfg['out_dir'], model_cfg['name'])
     os.makedirs(out, exist_ok=True)
-    np.savez(os.path.join(out, 'hypotheses.npz'), **r)
+    np.savez(os.path.join(out, 'jacobian.npz'), **r)
 
     make_figures(r, out, cfg)
     print('saved to', out)

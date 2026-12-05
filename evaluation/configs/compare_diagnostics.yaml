@@ -1,0 +1,15 @@
+# Cross-model figures (evaluation/compare_diagnostics.py) from saved layer-2 and layer-3 results.
+jacobian_dir: results/jacobian/   # out_dir of configs/jacobian_diagnostics.yaml and configs/conservative/attn_diag_c.yaml
+physics_dir: results/physics/     # out_dir of configs/physics_tests.yaml
+out_dir: results/compare/
+models:                           # dirs: result folder names (model names); several = a seed group (mean, lowest to highest)
+  - {label: BT-RASA, dirs: [BT-RASA, BT-RASA-seed1, BT-RASA-seed2]}
+  - {label: standard router, dirs: [BT-RASA-standard-router]}
+  - {label: no tap LayerNorm, dirs: [BT-RASA-no-tap-norm]}
+  - {label: feature keys, dirs: [BT-RASA-feature-keys]}
+  - {label: learned values, dirs: [BT-RASA-learned-values]}
+  - {label: no level input, dirs: [BT-RASA-no-level-input]}
+  - {label: 9 own taps, dirs: [BT-RASA-own-taps-9]}
+  - {label: BT-RASA-base, dirs: [BT-RASA-base]}
+  - {label: RPA, dirs: [RPA]}
+  - {label: RASA, dirs: [RASA]}

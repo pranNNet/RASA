@@ -1,0 +1,80 @@
+# Head diagnostics config (evaluation/bt_rasa/head_diagnostics.py), layer 4: RASA, RPA v1.1, BT-RASA and its ablations,
+# BT-RASA-base, LS-RASA. Conservative models: configs/conservative/attn_diag_c.yaml.
+model: experiments/bt_rasa/config.yaml   # or pass --model. Weights from <model_save_dir>/model.pt (or --weights <file>)
+data: experiments/rasa/dataset_config.yaml
+eval: evaluation/configs/eval_config.yaml   # score_res (importance, rollouts) and shock.threshold
+split: test
+samples: 3                       # first n samples of the split
+frames: [30, 60, 90]             # start frames per sample (each needs the next frame as truth)
+seed: 0
+
+n_cells: 1000        # query cells sampled per level per frame (cost: one gradient pass per head per level)
+smooth_max: 0.02     # smooth cell: per-cell |grad log rho| and |grad log P| both below this
+uniform_max: 1.0e-6  # selfsim, terms: also drop smooth cells whose |grad| is below this in every variable (free stream)
+n_per_type: 200      # smooth spots picked on the top level per frame, read at every level (saved as pat_smooth; no figure)
+
+n_boot: 1000         # resamples of the frames for the 90% intervals
+ci: 0.9
+min_effect:          # smallest effect that gets a role label in roles.md. Starting guesses.
+  physics: 0.02      # increase in the relative physics error without the head
+  damping: 0.1       # change in real damping without the head, in upwind units ((|u| + c) dx_l / 4)
+  sound: 0.3         # change in the sound speed ratio without the head (guess; tune)
+
+knockout_groups:     # roles: heads switched off together, by model name. Entries: head-group names or short head names (S4 = stencil h4, R0.1 = router 0 h1). Groups with unknown names are skipped. Missing model = default
+  default:           # any model without its own entry (ablations, seed runs: head numbers don't carry over between runs)
+    all router heads: [router 0, router 1]
+    all stencil heads: [stencil]
+  BT-RASA:
+    all router heads: [router 0, router 1]
+    all stencil heads: [stencil]
+    S4 + S10 + S13: [S4, S10, S13]   # the smoothing heads (former damping_tests.yaml smoothing_heads)
+  RPA:
+    all router heads: [router 0, router 1]
+    all stencil heads: [stencil]
+  BT-RASA-base:      # no stencil heads: one router layer at a time
+    router 0: [router 0]
+    router 1: [router 1]
+
+untrained_reference: true   # selectivity.png grey bands: a freshly initialised model of the same config (seed above)
+seed_runs:                  # selectivity.png faint markers: result folders (with heads.npz) of other seeds, by model name
+  BT-RASA: [results/heads/BT-RASA-seed1, results/heads/BT-RASA-seed2]
+
+router_ablation: false  # ablation and seed runs: off (full head analysis: true).
+# router_ablation.png (zero, mean, resample; later layers frozen vs free). false = skip
+
+# Ablation and seed runs: pruning, coarse_gain and rollout_knockouts are null. Full head analysis: uncomment the blocks below them.
+pruning: null
+# pruning:             # pruning.png / .md, models with stencil heads. null = skip
+#   tol: 0.1           # heads needed: coefficient within this (relative) of the full model
+
+coarse_gain: null
+# coarse_gain:         # coarse_gain.png. null = skip
+#   level: 2
+#   groups: [S4 + S10 + S13]          # knockout_groups labels of this model (missing ones are skipped)
+#   gains: [0.5, 0.75, 1.0, 1.25, 1.5]
+#   coefficient: sound                # x axis: sound (sound speed / Euler) or damping (upwind units)
+#   samples: 5                        # rollout: first n samples of the eval split
+#   steps: 100                        # rollout length (snapshots)
+
+rollout_knockouts: null
+# rollout_knockouts:   # rollout_knockouts.png. null = skip
+#   groups: [S4 + S10 + S13, all router heads]
+#   samples: 5
+#   steps: 100
+
+scaling_reference: null   # saved solver runs for the scaling test (npz, see scaling_reference); null = no solver numbers
+
+h3_lines: false      # terms / derivatives: thin lines joining one term's markers across heads
+term_groups:         # terms / derivatives: stencil heads grouped by the derivative they compute (brackets on the x axis), by model name. Heads in no group go last, without a bracket
+  BT-RASA:
+    ∇·u: [S0, S1, S2, S6, S7, S8]
+    ∇log P′: [S5, S11]
+    ∇log ρ′: [S12]
+    log P′ diff.: [S3, S4, S9, S10, S13]
+    unclear: [S14, S15]
+  RPA:               # provisional (from head_compare clusters); S0 and S7 alone
+    log P′ diff.: [S1, S5, S6, S10, S12, S14, S15]
+    ∇·u: [S3, S4, S9, S11, S13]
+    u, v diff.: [S2, S8]
+
+out_dir: results/heads/   # results go to out_dir/<model name>/

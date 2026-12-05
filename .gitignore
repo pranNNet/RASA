@@ -233,3 +233,4 @@ results
 archive
 tests
 *Zone.Identifier
+*.prof

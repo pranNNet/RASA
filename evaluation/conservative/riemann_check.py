@@ -28,67 +28,9 @@ from evaluation.evaluate import load_model
 from model.consistency import build_levels
 from model.refinement import refinement_masks
 from model.flux.physics import flux
+from evaluation.physics_tests import exact_riemann
 
 NAMES = ['mass', 'normal mom', 'tangential mom', 'energy']
-
-
-def exact_riemann(WL, WR, g):
-    '''WL, WR = (rho, u, P) raw, u normal to the jump. Returns sample(xi) -> (rho, u, P) at x/t = xi. Toro ch. 4, no vacuum.'''
-    rL, uL, pL = WL
-    rR, uR, pR = WR
-    cL, cR = np.sqrt(g * pL / rL), np.sqrt(g * pR / rR)
-
-    def fK(p, rK, pK, cK):
-        if p > pK:
-            A, B = 2 / ((g + 1) * rK), (g - 1) / (g + 1) * pK
-            q = np.sqrt(A / (p + B))
-            return (p - pK) * q, q * (1 - 0.5 * (p - pK) / (p + B))
-        f = 2 * cK / (g - 1) * ((p / pK) ** ((g - 1) / (2 * g)) - 1)
-        return f, (p / pK) ** (-(g + 1) / (2 * g)) / (rK * cK)
-
-    p = max(1e-8, 0.5 * (pL + pR) - 0.125 * (uR - uL) * (rL + rR) * (cL + cR))
-    for _ in range(100):
-        f1, d1 = fK(p, rL, pL, cL)
-        f2, d2 = fK(p, rR, pR, cR)
-        pn = max(1e-10, p - (f1 + f2 + uR - uL) / (d1 + d2))
-        done = abs(pn - p) < 1e-12 * (pn + p)
-        p = pn
-        if done:
-            break
-    f1, _ = fK(p, rL, pL, cL)
-    f2, _ = fK(p, rR, pR, cR)
-    us = 0.5 * (uL + uR) + 0.5 * (f2 - f1)
-
-    def sample(xi):
-        if xi <= us:                                    # left of the contact
-            if p > pL:                                  # left shock
-                S = uL - cL * np.sqrt((g + 1) / (2 * g) * p / pL + (g - 1) / (2 * g))
-                if xi <= S:
-                    return rL, uL, pL
-                return rL * ((p / pL + (g - 1) / (g + 1)) / ((g - 1) / (g + 1) * p / pL + 1)), us, p
-            cs = cL * (p / pL) ** ((g - 1) / (2 * g))   # left rarefaction
-            if xi <= uL - cL:
-                return rL, uL, pL
-            if xi >= us - cs:
-                return rL * (p / pL) ** (1 / g), us, p
-            u = 2 / (g + 1) * (cL + (g - 1) / 2 * uL + xi)
-            c = 2 / (g + 1) * (cL + (g - 1) / 2 * (uL - xi))
-            return rL * (c / cL) ** (2 / (g - 1)), u, pL * (c / cL) ** (2 * g / (g - 1))
-        if p > pR:                                      # right shock
-            S = uR + cR * np.sqrt((g + 1) / (2 * g) * p / pR + (g - 1) / (2 * g))
-            if xi >= S:
-                return rR, uR, pR
-            return rR * ((p / pR + (g - 1) / (g + 1)) / ((g - 1) / (g + 1) * p / pR + 1)), us, p
-        cs = cR * (p / pR) ** ((g - 1) / (2 * g))       # right rarefaction
-        if xi >= uR + cR:
-            return rR, uR, pR
-        if xi <= us + cs:
-            return rR * (p / pR) ** (1 / g), us, p
-        u = 2 / (g + 1) * (-cR + (g - 1) / 2 * uR + xi)
-        c = 2 / (g + 1) * (cR - (g - 1) / 2 * (uR - xi))
-        return rR * (c / cR) ** (2 / (g - 1)), u, pR * (c / cR) ** (2 * g / (g - 1))
-
-    return sample
 
 
 def jump_sides(kind, r, C, gamma, cf):

@@ -1,7 +1,8 @@
 '''
 head_terms.py
 
-Per-head split of the update, for models with stencil heads (RPA v1.1, BT-RASA). Used by attn_diagnostics.py
+Per-head split of the update, for models with stencil heads (RPA v1.1, BT-RASA and its ablation switches:
+attn.router, stencil_heads.keys, stencil_heads.values). Used by bt_rasa/head_diagnostics.py
 (h3_terms, h3_derivatives, h3_terms_vs_derivatives). From investigations/head_terms (head_compare.py,
 head_terms.py, head_reads.py), unchanged in maths.
 
@@ -37,14 +38,27 @@ def has_stencil_heads(model):
     return hasattr(model, 'Heads') and hasattr(model, 'Router')
 
 
+def router_layers(model):
+    '''attention layers of the router: folded router, standard router (model/attention.py inside it) or RASA's attention'''
+    att = model.Router if hasattr(model, 'Router') else model.Attention
+    return (att.attn if hasattr(att, 'attn') else att).layers
+
+
 def inputs(model, t, l):
-    '''tap copy t -> (query Eq, router keys, stencil-head keys, payload phi)'''
+    '''tap copy t -> (query Eq, router input (as model.Router takes it), stencil-head keys, stencil-head values)'''
     phi = payload(t, model.Heads.offsets)
     Eq, Et, feat = model.Encoder(t, phi, l)
-    if hasattr(model, 'Lift'):                     # BT-RASA: tap tokens psi for both
+    if hasattr(model, 'Lift'):                     # BT-RASA: tap tokens psi (switches: keys, values)
         psi = model.Lift(feat)
-        return Eq, psi, psi, phi
+        keys = feat if getattr(model, 'keys', 'psi') == 'features' else psi
+        vals = model.Values(psi) if getattr(model, 'values', 'payload') == 'learned' else phi
+        return Eq, psi, keys, vals
     return Eq, Et, feat, phi                       # RPA: 64-wide tokens for the router, raw features for heads
+
+
+def router_keys(model, x):
+    '''router input -> what each attention layer reads (the standard router first maps psi to d_model)'''
+    return model.Router.proj(x) if hasattr(model.Router, 'proj') else x
 
 
 def router_head(layer, Eq, keys, k):
@@ -73,7 +87,7 @@ def router_layer_end(layer, Eq, heads):
 
 
 def n_router(model):
-    return sum((layer.mha.num_heads if hasattr(layer, 'mha') else layer.H) for layer in model.Router.layers)
+    return sum((layer.mha.num_heads if hasattr(layer, 'mha') else layer.H) for layer in router_layers(model))
 
 
 def stencil_head(H, h, keys, phi, i):
@@ -91,16 +105,16 @@ def split_update(model, T, l):
     nR, nS = n_router(model), model.Heads.H
     tq, tscale, tcentre = T[nR + nS:]
     Eq, r = inputs(model, tq, l)[0], 0
-    for layer in model.Router.layers:
+    for layer in router_layers(model):
         heads = []
         for k in range(layer.mha.num_heads if hasattr(layer, 'mha') else layer.H):
-            heads.append(router_head(layer, Eq, inputs(model, T[r], l)[1], k))
+            heads.append(router_head(layer, Eq, router_keys(model, inputs(model, T[r], l)[1]), k))
             r += 1
         Eq = router_layer_end(layer, Eq, heads)
     dR = 0
     for i in range(nS):
-        _, _, keys, phi = inputs(model, T[nR + i], l)
-        rr, lv, d = stencil_head(model.Heads, Eq, keys, phi, i)
+        _, _, keys, vals = inputs(model, T[nR + i], l)
+        rr, lv, d = stencil_head(model.Heads, Eq, keys, vals, i)
         dR = dR + rr * (lv * d).sum(-1, keepdim=True)
     xc = tscale[:, CENTER]
     c = torch.exp(0.5 * (xc[:, 3] - xc[:, 0]))
@@ -109,7 +123,7 @@ def split_update(model, T, l):
 
 
 def split_stencil(model, taps, l):
-    '''taps [Q, 17, 4] -> D [n_readers, Q, 4, 17, 4]: each reader's piece of the change stencil (J - I)'''
+    '''taps [Q, K, 4] -> D [n_readers, Q, 4, K, 4]: each reader's piece of the change stencil (J - I)'''
     n = n_router(model) + model.Heads.H + 3
     with torch.enable_grad():
         T = [taps.detach().clone().requires_grad_(True) for _ in range(n)]
@@ -120,13 +134,16 @@ def split_stencil(model, taps, l):
     return D
 
 
-def terms(D, taps, l, model):
-    '''D [n, Q, 4, 17, 4] pieces -> [n, Q, 6] Euler term values per reader (sum over readers = model total)'''
-    o = OFFSETS.to(D).float()
+def terms(D, taps, l, model, offsets=None):
+    '''D [n, Q, 4, K, 4] pieces -> [n, Q, 6] Euler term values per reader (sum over readers = model total).
+    offsets: tap offsets [K, 2] or per cell [Q, K, 2] (default the 17 taps). Only first moments are used, so a tap
+    that averages several cells (LS-RASA rings) enters exactly through its centroid.'''
+    o = (OFFSETS if offsets is None else offsets).to(D).float()
+    o = o.expand(D.shape[1], *o.shape[-2:])                              # [Q, K, 2]
     dxl, dt, ainf, g = 2 ** l * model.Encoder.dx, model.Encoder.dt, model.a_inf, model.gamma
     vel = taps[:, CENTER, 1:3]
     f = vel / vel.norm(dim=1, keepdim=True).clamp_min(1e-12)             # flow direction [Q, 2]
-    m1 = lambda a, b: D[:, :, a, :, b] @ o                               # [n, Q, 2]
+    m1 = lambda a, b: torch.einsum('nqk,qkd->nqd', D[:, :, a, :, b], o)  # [n, Q, 2]
     adv = lambda a: -(m1(a, a) * f).sum(-1) * dxl / dt
     out = {'adv_rho': adv(0), 'adv_P': adv(3), 'adv_u': 0.5 * (adv(1) + adv(2)),
            'force': -g * dxl / (2 * ainf * dt) * (m1(1, 3)[..., 0] + m1(2, 3)[..., 1]),
@@ -137,9 +154,9 @@ def terms(D, taps, l, model):
 
 def maps(model, taps, l):
     '''-> A [Q, H, 4, 12] = r l^T per stencil head, d [Q, H, 12]'''
-    Eq, kr, ks, phi = inputs(model, taps, l)
+    Eq, kr, ks, vals = inputs(model, taps, l)
     h = model.Router(Eq, kr)
-    out = [stencil_head(model.Heads, h, ks, phi, i) for i in range(model.Heads.H)]
+    out = [stencil_head(model.Heads, h, ks, vals, i) for i in range(model.Heads.H)]
     A = torch.stack([rr[:, :, None] * lv[:, None, :] for rr, lv, _ in out], 1)
     return A, torch.stack([d for _, _, d in out], 1)
 

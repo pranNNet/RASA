@@ -23,10 +23,11 @@ parts:
   reflux: [reflux]
 
 models:
-  - {label: RASA, config: experiments/rasa/config.yaml}
-  - {label: RPA, config: experiments/rpa/config.yaml}
-  - {label: RPAC, config: experiments/rpac/config.yaml}
-  - {label: RFA, config: experiments/rfa/config.yaml}
+  # - {label: RASA, config: experiments/rasa/config.yaml}
+  # - {label: RPA, config: experiments/rpa/config.yaml}
+  # - {label: RPAC, config: experiments/rpac/config.yaml}
+  # - {label: RFA, config: experiments/rfa/config.yaml}
   - {label: BT-RASA, config: experiments/bt_rasa/config.yaml}
   - {label: BT-RASA-base, config: experiments/bt_rasa_base/config.yaml}
-  - {label: LS-RASA, config: experiments/ls_rasa/config.yaml}
+  - {label: BT-RASA-standard-router, config: experiments/ablations/standard_router/config.yaml}
+  # - {label: LS-RASA, config: experiments/ls_rasa/config.yaml}

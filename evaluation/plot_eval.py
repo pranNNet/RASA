@@ -2,7 +2,7 @@
 plot_eval.py
 
 Plot any number of evaluate.py results files: one curve per model (mean over samples) per metric
-vs step, with a band over the middle 50% of samples (25th-75th percentile), and a summary table.
+vs snapshot (k > 1 runs: only the snapshots they reach), with a band over the middle 50% of samples (25th-75th percentile), and a summary table.
 Never loads a model.
 Means skip NaN, so samples that blew up drop out after their blowup step (see the blowups column).
 Metrics only some models have (conservative: shock_dist, budget_err, floor; blocks: computed, ...) are drawn for
@@ -24,6 +24,9 @@ TOTALS = ['mass', 'x momentum', 'y momentum', 'energy']
 PLOTS = {'l1': (VARS, 'L1 error'),
          'l1_shock_band': (VARS, 'L1 error in shock band'),
          'totals_err': (TOTALS, 'relative total error'),
+         'vrmse': (VARS, 'VRMSE (RMSE / std of true field)'),
+         'corr': (VARS, 'correlation with true field'),
+         'band_energy': (None, 'predicted / true kinetic energy'),
          'shock_overlap': (None, 'shock IoU'),
          'queries': (None, 'query cells'),
          'step_time': (None, 'seconds per step'),
@@ -60,6 +63,12 @@ def band(r, key):
     return np.nanpercentile(a, 25, axis=0), np.nanpercentile(a, 75, axis=0)
 
 
+def outside_legend(ax, **kw):
+    '''Legend to the right of ax, outside every panel. Call after fig.tight_layout(); savefig with bbox_inches='tight'
+    then widens the image to fit it.'''
+    ax.legend(loc='upper left', bbox_to_anchor=(1.02, 1), frameon=False, **kw)
+
+
 def plot_levels(results, key, out):
     '''Per-level metric (queries, floor). One colour per model, one line style per level (L0 solid, L1 dashed, ...).
     Any level count. Models without the metric are left out.'''
@@ -74,14 +83,14 @@ def plot_levels(results, key, out):
         n_lev = max(n_lev, q.shape[1])
         for l in range(q.shape[1]):
             ax.plot(steps, q[:, l], color=f'C{n}', ls=styles[l % len(styles)])
-    ax.set_xlabel('step')
+    ax.set_xlabel('snapshot')
     ax.set_ylabel(PLOTS[key][1])
     # legend: colour = model, line style = level
     models = [Line2D([], [], color=f'C{n}', label=label) for n, (label, r) in enumerate(results.items()) if has(r, key)]
     levels = [Line2D([], [], color='grey', ls=styles[l % len(styles)], label=f'L{l}') for l in range(n_lev)]
-    ax.legend(handles=models + levels)
-    fig.tight_layout()
-    fig.savefig(os.path.join(out, f'{key}.png'), dpi=120)
+    fig.tight_layout()           # lay out the panels first, so the legend widens the image instead of squeezing them
+    outside_legend(ax, handles=models + levels)
+    fig.savefig(os.path.join(out, f'{key}.png'), dpi=120, bbox_inches='tight')
     plt.close(fig)
 
 
@@ -91,6 +100,10 @@ def plot_metric(results, key, out):
     if key in ('queries', 'floor'):
         return plot_levels(results, key, out)
     titles, ylabel = PLOTS[key]
+    if key == 'band_energy':       # one panel per wavenumber band, edges from the results file
+        e = next(r['band_edges'] for r in results.values() if has(r, key))
+        names = ['large', 'medium', 'small'] if len(e) == 4 else [''] * (len(e) - 1)
+        titles = [f'{n} scales (k = {a}-{b - 1})'.strip() for n, a, b in zip(names, e[:-1], e[1:])]
     n = len(titles) if titles else 1
     fig, axes = plt.subplots(1, n, figsize=(4 * n, 3.5), squeeze=False)
     for n, (label, r) in enumerate(results.items()):
@@ -99,20 +112,25 @@ def plot_metric(results, key, out):
         c, b = curve(r, key), band(r, key)
         steps = np.arange(1, len(c) + 1)
         for k, ax in enumerate(axes[0]):
-            line, = ax.plot(steps, c[:, k] if titles else c, color=f'C{n}', label=label)
+            y = c[:, k] if titles else c
+            ok = np.isfinite(y)                 # k > 1: only the snapshots the model reaches are scored
+            line, = ax.plot(steps[ok], y[ok], color=f'C{n}', label=label)
             if b is not None:
                 lo, hi = (v[:, k] if titles else v for v in b)
-                ax.fill_between(steps, lo, hi, color=line.get_color(), alpha=0.2, lw=0)
+                ax.fill_between(steps[ok], lo[ok], hi[ok], color=line.get_color(), alpha=0.2, lw=0)
     for k, ax in enumerate(axes[0]):
         if key in LOG:
             ax.set_yscale('log')
-        ax.set_xlabel('step')
+        ax.set_xlabel('snapshot')
         ax.set_ylabel(ylabel)
+        if key == 'band_energy':
+            ax.axhline(1, color='k', lw=0.8, ls=':')
+            ax.set_yscale('log')
         if titles:
             ax.set_title(titles[k])
-    axes[0, 0].legend()
-    fig.tight_layout()
-    fig.savefig(os.path.join(out, f'{key}.png'), dpi=120)
+    fig.tight_layout()           # lay out the panels first, so the legend widens the image instead of squeezing them
+    outside_legend(axes[0, -1])
+    fig.savefig(os.path.join(out, f'{key}.png'), dpi=120, bbox_inches='tight')
     plt.close(fig)
 
 
@@ -132,20 +150,21 @@ def plot_spectrum(results, out):
         E = np.nanmean(first['spectrum_true'][:, j], axis=0)
         ax.loglog(np.arange(1, len(E)), E[1:], 'k--', label='true')
         ax.set(title=f'step {s}', xlabel='wavenumber k (cycles per region)', ylabel='E(k)')
-    axes[0, 0].legend()
-    fig.tight_layout()
-    fig.savefig(os.path.join(out, 'spectrum.png'), dpi=120)
+    fig.tight_layout()           # lay out the panels first, so the legend widens the image instead of squeezing them
+    outside_legend(axes[0, -1])
+    fig.savefig(os.path.join(out, 'spectrum.png'), dpi=120, bbox_inches='tight')
     plt.close(fig)
 
 
 def summary_table(results, steps):
-    '''Markdown table: mean L1 (all vars), shock IoU, energy error at the given steps, plus blowups, mean queries,
+    '''Markdown table: mean L1 (all vars), shock IoU, energy error at the given steps, plus blowups, mean correlation
+    time (snapshots, mean over samples and variables), mean queries,
     computed cells, step time, peak memory, w and padding cells. Columns only some models have (shock distance,
     worst energy budget error, floored cells per step) are added when any model has them; others show '-'.'''
     any_ = lambda key: any(has(r, key) for r in results.values())
     dist, budget, floor = any_('shock_dist'), any_('budget_err'), any_('floor')
     head = ['model'] + [f'{m} @{s}' for m in ('L1', 'IoU') + (('dist',) if dist else ()) + ('E err',) for s in steps] + \
-           ['blowups'] + (['max E budget'] if budget else []) + (['floored/step'] if floor else []) + \
+           ['blowups', 'corr time'] + (['max E budget'] if budget else []) + (['floored/step'] if floor else []) + \
            ['queries', 'computed', 's/step', 'peak GB', 'w', 'pad cells']
     fmt = lambda x, f='.3g': '-' if not np.isfinite(x) else format(x, f)
     rows = []
@@ -157,7 +176,8 @@ def summary_table(results, steps):
         iou, e = curve(r, 'shock_overlap'), curve(r, 'totals_err')[:, 3]
         d = curve(r, 'shock_dist').mean(axis=1) if has(r, 'shock_dist') else nan
         b = r['blowup_step']
-        row = [label] + at(l1) + at(iou) + (at(d) if dist else []) + at(e) + [f'{(b > 0).sum()}/{len(b)}']
+        ct = fmt(np.nanmean(r['corr_time']), '.0f') if 'corr_time' in r else '-'
+        row = [label] + at(l1) + at(iou) + (at(d) if dist else []) + at(e) + [f'{(b > 0).sum()}/{len(b)}', ct]
         if budget:
             row.append(fmt(np.nanmax(r['budget_err'][..., 3]) if has(r, 'budget_err') else np.nan))
         if floor:
@@ -172,12 +192,18 @@ def summary_table(results, steps):
     return '\n'.join(lines + ['| ' + ' | '.join(row) + ' |' for row in rows])
 
 
-def main(files, out, steps=(1, 10, 30, 60, 120)):
-    os.makedirs(out, exist_ok=True)
+def load_results(files):
+    '''evaluate.py results files -> {label: dict of arrays}'''
     results = {}
     for f in files:
         with np.load(f) as d:
             results[str(d['label'])] = {k: d[k] for k in d.files}
+    return results
+
+
+def main(files, out, steps=(1, 10, 30, 60, 120)):
+    os.makedirs(out, exist_ok=True)
+    results = load_results(files)
     with np.errstate(invalid='ignore'), __import__('warnings').catch_warnings():
         __import__('warnings').simplefilter('ignore', RuntimeWarning)   # all-NaN steps after blowups
         for key in PLOTS:

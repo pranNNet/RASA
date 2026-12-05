@@ -19,6 +19,7 @@ from model.rpa.rpa import RPA
 from model.rpac.rpac import RPAC
 from model.rfa.rfa import RFA
 from model.bt_rasa.bt_rasa import BTRASA, BTRASABase
+from model.bt_rasa_c.bt_rasa_c import BTRASAC
 from model.ls_rasa.ls_rasa import LSRASA
 from train.dataset import RASADataset
 from train.loss import per_level_loss
@@ -26,7 +27,7 @@ from train.loss import per_level_loss
 STAGES = ['stage1', 'stage2', 'stage3'] #should be an input parameter to the training
 MODELS = {'RASA': RASA, 'RPA': RPA, 
           'RPAC': RPAC, 'RFA': RFA, 
-          'BT-RASA': BTRASA, 'BT-RASA-base': BTRASABase,
+          'BT-RASA': BTRASA, 'BT-RASA-base': BTRASABase, 'BT-RASA-C': BTRASAC,
           'LS-RASA': LSRASA}   # model_cfg['type'] -> class
 
 # Helper
@@ -238,6 +239,8 @@ def run_stage(model, stage_name,
                 scalars.update({f'queries/level{l}': int(M.sum()) for l, M in enumerate(out['masks'])})
                 # conservative variants: floored cells per level (the only step that breaks conservation)
                 scalars.update({f'floor/level{l}': n for l, n in enumerate(out.get('floor', []))})
+                # BT-RASA-C (flux.limiter: theta): faces whose flux the theta limiter scaled down, per level
+                scalars.update({f'theta/level{l}': n for l, n in enumerate(out.get('theta', []))})
                 # LS models: blocks redone by E2 (only when e2.enabled, so normally empty in training)
                 scalars.update({f'e2/level{l}': sum(c[0] for c in cs if c) for l, cs in enumerate(out.get('e2', []))})
                 for k, v in scalars.items():

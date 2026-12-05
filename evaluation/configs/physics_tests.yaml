@@ -1,0 +1,45 @@
+# Physics tests config (evaluation/physics_tests.py): hand-made initial states, full rollouts, any model.
+model: experiments/bt_rasa/config.yaml   # or pass --model. Weights from <model_save_dir>/model.pt (or weights: <file>)
+data: experiments/rasa/dataset_config.yaml   # symmetry test frames only
+split: test
+out_dir: results/physics/                # results go to out_dir/<model name or label>/
+batch_size: 8                            # model: cases run together per rollout (CPU memory ~ batch_size x (steps + 1) x 4 N^2 x 4 bytes; null = all)
+
+shock:                                   # planar shock into gas at rest; post-shock state from Rankine-Hugoniot
+  directions: [x, y]
+  pressure_ratios: [1.5, 3, 10, 30]      # across the shock. Training data reach: check; the largest may be outside it
+  courants: [0.5, 1.0]                   # max (|u| + c) dt / dx, set by scaling P
+  start: 0.25                            # shock start, fraction of the domain; runs until it would pass 0.8
+  max_steps: 120
+  fit_from: 5                            # speed fitted from this step on (skips the start-up)
+expansion:                               # the shock states swapped: should spread into a rarefaction, not move as a jump
+  pressure_ratios: [3, 10]
+  courant: 0.5
+  steps: 40
+pulse:                                   # small isentropic Gaussian pressure bump in still gas
+  amp: 0.02                              # log P' height
+  width: 8                               # Gaussian sigma in model cells
+  steps: 80                              # capped so the ring stays inside 0.4 of the domain
+symmetry: null   # ablation and seed runs: off (full run: uncomment the block below)
+# symmetry:                                # data frames rotated and mirrored
+#   samples: 3
+#   frames: [30, 60, 90]
+#   rollout_steps: 30
+odd_even:                                # Quirk: moving shock with a density kick on the centre line, aligned and at 45 degrees
+  pressure_ratio: 10
+  courant: 0.5
+  eps: 1.0e-3                            # relative density kick
+  band: 8                                # cells either side of the centre line that are measured
+  measure_from: 5
+jump_probe:                              # jumps at rest with tiny white noise (from the former damping_tests.yaml)
+  jumps: [contact, moving, pressure]
+  ratios: [1.1, 1.5, 3.0, 10.0]          # rho ratio (contact, moving) or P ratio (pressure)
+  courants: [1.0, 1.5, 2.0]              # C = dt N / L (|u| + |v| + 2c), max over both sides
+  steps: 20
+  measure_from: 5
+  band: 10
+  edge: 8
+  eps: 1.0e-4
+
+precomputed: []                          # saved solver runs of the same cases (--export-cases writes the initial states):
+#  - {label: WENO 128, dir: results/solver/physics_cases_128, config: experiments/bt_rasa/config.yaml}

@@ -1,0 +1,61 @@
+# BT-RASA-C model config. Same as experiments/bt_rasa/config.yaml except name, type, save dir and the flux section.
+# Conservative: central sends per cell + entropy-variable dissipation per face (model/bt_rasa_c/bt_rasa_c.py).
+
+name: BT-RASA-C
+type: BT-RASA-C
+model_save_dir: ./experiments/bt_rasa_c
+
+refine:
+  n_levels: 3 # M levels: 0 = dx, L1 = 2dx, L2 = 4dx, ... (L{M-1} = 2^(M-1) dx)
+  tol: 0.05
+  dilation: 1 #w: grow L0 by w coarse cells on each side
+  block_size: 4 # B: round each level's region up to B x B blocks of that level
+
+stencil:
+
+embed:
+  N_tap: 6
+  N_query: 4  # Mach (2), level, cfl
+
+tap_lift:     # tap features (6) -> N_lift -> F tap tokens psi, then LayerNorm
+  N_lift: 32
+  F: 32
+
+attn:         # folded router
+  d_model: 64
+  N_attn_layers: 2
+  N_heads: 4
+  N_hidden: 128
+
+stencil_heads:  # keyed on psi (F numbers); 8 outputs (central sends, 2 axes x 4 variables), set in the code
+  N_heads: 16
+  d_k: 8
+  r_max: 2.0
+
+flux:   # conservative update (shared code with RPA-C and RFA: model/flux/)
+  abs_hidden: 64           # width of the A-central MLP (Mach -> 8 central sends). As RPA-C
+  dissipation_hidden: 64   # width of the MLP (h_L + h_R, |h_L - h_R|) -> L (one 4 x 4 per axis). Starting guess
+  dissipation_init: 0.1    # initial damping as a fraction of beta_max (L0, gas at rest, rho' = P' = 1). Proposal: ~0.1
+  beta_max: 0.25           # cap on the damping a checkerboard sees, per axis (2D checkerboard factor 1 - 8 beta >= -1)
+  limiter: theta           # theta limiter on face fluxes before the update (null = off, floor only)
+  theta_eps: 1.0e-5        # theta keeps rho', P' >= theta_eps. Above the floor values, so the floor stays a backstop. Starting guess
+  fill: bilinear           # coarse-to-fine fill in level consistency
+  rho_min: 1.0e-6          # floor on rho' (last resort, counted in out['floor'])
+  p_min: 1.0e-6            # floor on P'
+
+execution:
+  chunk_size: 131072   # cells per network pass (null = all at once). Keep a multiple of block_size^2 so chunks hold whole tiles
+  checkpoint: false    # recompute each chunk in backward to save memory (training only)
+  block_pad: 64        # active block count rounded up to a multiple of this (fixed shapes)
+
+physics:
+  gamma: 1.4
+  domain:
+    Lx: 1.0
+    Ly: 1.0
+    Nx: 256
+    Ny: 256
+    dt: 0.0025
+  scale:
+    rho_inf: 1.0
+    P_inf: 1.0

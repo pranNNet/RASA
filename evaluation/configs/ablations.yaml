@@ -1,0 +1,70 @@
+# Ablation sub-suite config: test-time variants (evaluation/ablations/run_variants.py) and the ablation figures
+# (evaluation/ablations/plot_ablations.py). Seed runs and trained ablations are scored by evaluate.py as usual
+# (their own eval_config entries); their results files are listed under figures below.
+eval: evaluation/configs/eval_config.yaml   # data, split, steps, score_res, ...
+out_dir: results/ablations/                 # run_variants: one <label>.npz per variant
+figure_dir: results/ablations/figures/
+
+variants:            # base config plus overrides / weights ({name} = model name) / intervention
+  - {label: BT-RASA (tol 0.025), config: experiments/bt_rasa/config.yaml, overrides: {refine.tol: 0.025}}
+  - {label: BT-RASA (tol 0.1), config: experiments/bt_rasa/config.yaml, overrides: {refine.tol: 0.1}}
+  - {label: BT-RASA (tol 0.2), config: experiments/bt_rasa/config.yaml, overrides: {refine.tol: 0.2}}
+  - {label: BT-RASA (4 levels), config: experiments/bt_rasa/config.yaml, overrides: {refine.n_levels: 4}}
+  - {label: BT-RASA (block size 1), config: experiments/bt_rasa/config.yaml, overrides: {refine.block_size: 1}}
+  - {label: BT-RASA (stage 1), config: experiments/bt_rasa/config.yaml, weights: 'checkpoints/{name}/stage1_best.pt'}
+  - {label: BT-RASA (stage 2), config: experiments/bt_rasa/config.yaml, weights: 'checkpoints/{name}/stage2_best.pt'}
+  - {label: BT-RASA (stage 3), config: experiments/bt_rasa/config.yaml, weights: 'checkpoints/{name}/stage3_best.pt'}
+  - {label: BT-RASA (frozen mean attention), config: experiments/bt_rasa/config.yaml, intervention: frozen_mean_attention}
+
+figures:             # L1 vs snapshot; seed_groups: {label: [results files]}, runs: [results files]
+  - name: four_levels
+    title: Four levels at test time
+    runs: [results/BT-RASA.npz, results/ablations/BT-RASA (4 levels).npz]
+  - name: block_size
+    title: Block size at test time
+    runs: [results/BT-RASA.npz, results/ablations/BT-RASA (block size 1).npz]
+  - name: pushforward_stages
+    title: Checkpoints after each training stage
+    runs: [results/ablations/BT-RASA (stage 1).npz, results/ablations/BT-RASA (stage 2).npz,
+           results/ablations/BT-RASA (stage 3).npz, results/BT-RASA.npz]
+  - name: frozen_mean_attention
+    title: Router attention frozen to its mean
+    runs: [results/BT-RASA.npz, results/ablations/BT-RASA (frozen mean attention).npz, results/BT-RASA-standard-router.npz]
+  - name: seeds
+    title: Spread over three training seeds
+    seed_groups: {BT-RASA: [results/BT-RASA.npz, results/BT-RASA-seed1.npz, results/BT-RASA-seed2.npz]}
+  - name: standard_router
+    title: Standard cross-attention router
+    seed_groups: {BT-RASA: [results/BT-RASA.npz, results/BT-RASA-seed1.npz, results/BT-RASA-seed2.npz]}
+    runs: [results/BT-RASA-standard-router.npz]
+  - name: no_tap_norm
+    title: No LayerNorm on tap tokens
+    seed_groups: {BT-RASA: [results/BT-RASA.npz, results/BT-RASA-seed1.npz, results/BT-RASA-seed2.npz]}
+    runs: [results/BT-RASA-no-tap-norm.npz]
+  - name: feature_keys
+    title: Raw tap features as stencil-head keys
+    seed_groups: {BT-RASA: [results/BT-RASA.npz, results/BT-RASA-seed1.npz, results/BT-RASA-seed2.npz]}
+    runs: [results/BT-RASA-feature-keys.npz]
+  - name: learned_values
+    title: Learned values instead of the fixed payload
+    seed_groups: {BT-RASA: [results/BT-RASA.npz, results/BT-RASA-seed1.npz, results/BT-RASA-seed2.npz]}
+    runs: [results/BT-RASA-learned-values.npz]
+  - name: no_level_input
+    title: No level index in the query
+    seed_groups: {BT-RASA: [results/BT-RASA.npz, results/BT-RASA-seed1.npz, results/BT-RASA-seed2.npz]}
+    runs: [results/BT-RASA-no-level-input.npz]
+  - name: own_taps_9
+    title: 3 x 3 taps only
+    seed_groups: {BT-RASA: [results/BT-RASA.npz, results/BT-RASA-seed1.npz, results/BT-RASA-seed2.npz]}
+    runs: [results/BT-RASA-own-taps-9.npz]
+
+sweeps:              # L1 at chosen snapshots vs time per snapshot
+  - name: refinement_tolerance
+    title: Accuracy vs cost over the refinement tolerance
+    value_label: refine.tol
+    steps: [30, 60, 120]
+    runs:
+      - {file: results/ablations/BT-RASA (tol 0.025).npz, value: 0.025}
+      - {file: results/BT-RASA.npz, value: 0.05}
+      - {file: results/ablations/BT-RASA (tol 0.1).npz, value: 0.1}
+      - {file: results/ablations/BT-RASA (tol 0.2).npz, value: 0.2}
