@@ -117,7 +117,7 @@ class BTRASA(RPA):
         own_taps 9: the first 9 taps (the 3 x 3)
         '''
         taps, idx, keep = gather_tiles(X, M, self.cfg['refine']['block_size'],
-                                       pad=self.cfg.get('execution', {}).get('block_pad', 1))
+                                       pad=self.cfg.get('execution', {}).get('block_pad', 1), bc=self.bc)
         return taps[:, :self.own_taps], idx, keep
 
 class BTRASABase(BTRASA):

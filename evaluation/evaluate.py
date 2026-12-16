@@ -45,6 +45,11 @@ Eval config model entries: {label, config} plus optional
   score_res: 64    overrides the config's score_res for this entry (coarse-solver comparison)
   precomputed: dir saved solver run instead of a model: dir/sample_<i:03d>.npy, raw (rho, u, v, P) [T+1, 4, n, n]
                    from frame 0 of dataset sample i, one entry per snapshot; config gives physics.scale (and gamma)
+  substeps: 2      the model is built with dt / substeps and called substeps times per snapshot (smaller Courant
+                   number, same snapshots). Cost metrics stay per snapshot: queries, computed and pad_cells are summed
+                   over the calls, block_waste is their mean, step_time and peak_mem cover all of them
+  boundary_condition: periodic   overrides the model config's physics.boundary_condition (ghost cells: outflow |
+                   periodic) for this entry, so one trained model can be scored both ways
 
 Run from rasa/:  python -m evaluation.evaluate [--config evaluation/configs/eval_config.yaml] [--families bt_rasa cons_rasa]
                  [--data experiments/<name>/dataset_config.yaml]   (another test set: results go to out_dir/<name>/)
@@ -206,7 +211,8 @@ def block_cost(model, X, masks):
     n_pad = -(-nb // pad) * pad - nb
     with torch.no_grad():
         Xs = build_levels(model.to_model_vars(X), model.cfg['refine']['n_levels'], model.gamma)
-        cell_masks = refinement_masks(Xs, model.cfg['refine']['tol'], model.cfg['refine']['dilation'])
+        cell_masks = refinement_masks(Xs, model.cfg['refine']['tol'], model.cfg['refine']['dilation'],
+                                      bc=getattr(model, 'bc', 'outflow'))
     return nb * B * B, n_pad * B * B, block_waste(cell_masks, masks, B)
 
 
@@ -216,10 +222,10 @@ def takes_k(model):
     return 'k' in inspect.signature(model.forward).parameters
 
 
-def evaluate_model(model, model_cfg, data_cfg, ev, device='cpu', k=1, precomputed=None):
+def evaluate_model(model, model_cfg, data_cfg, ev, device='cpu', k=1, precomputed=None, substeps=1):
     '''Rolls out every sample of ev['split'] and returns the dict of arrays described at the top.
     k: step size (snapshots per call, models with takes_k). precomputed: folder of saved solver runs (model is then
-    ignored, pass None).'''
+    ignored, pass None). substeps: calls per scored step (the model must already be built with dt / substeps).'''
     import torch
     gamma, sc = data_cfg['gamma'], model_cfg['physics']['scale']
     if precomputed is None:
@@ -280,18 +286,25 @@ def evaluate_model(model, model_cfg, data_cfg, ev, device='cpu', k=1, precompute
                     torch.cuda.synchronize()
                     torch.cuda.reset_peak_memory_stats()
                 t0 = time.perf_counter()
+                calls = []                             # (state before the call, out) per substep
                 with torch.no_grad():
-                    dX, out = model(X, return_levels=True, **kw)
+                    for _ in range(substeps):
+                        dX, out = model(X, return_levels=True, **kw)
+                        calls.append((X, out))
+                        X = X + dX
                 if cuda:
                     torch.cuda.synchronize()
                     r['peak_mem'][s, t - 1] = torch.cuda.max_memory_allocated() / 2**30
                 times[s, t - 1] = (time.perf_counter() - t0) / per
-                r['computed'][s, t - 1], r['pad_cells'][s, t - 1], r['block_waste'][s, t - 1] = \
-                    block_cost(model, X, out['masks'])
-                X = X + dX
-                r['queries'][s, t - 1] = [m.sum().item() for m in out['masks']]
+                cost = [block_cost(model, Xc, o['masks']) for Xc, o in calls]
+                r['computed'][s, t - 1] = sum(c[0] for c in cost)
+                r['pad_cells'][s, t - 1] = sum(c[1] for c in cost)
+                r['block_waste'][s, t - 1] = np.mean([c[2] for c in cost])
+                r['queries'][s, t - 1] = [sum(o['masks'][l].sum().item() for _, o in calls) for l in range(n_lev)]
                 if 'floor' in out:
-                    r['floor'][s, t - 1] = out['floor']
+                    r['floor'][s, t - 1] = sum(np.asarray(o['floor']) for _, o in calls)
+                if 'edge' in out:                      # what came through the edges over all substeps
+                    out = {**out, 'edge': sum(o['edge'] for _, o in calls)}
                 p = X[0].double().cpu().numpy()
 
             if not np.isfinite(p).all() or (p[[0, 3]] <= 0).any():
@@ -363,13 +376,18 @@ def run_entry(m, ev, data_cfg, out_dir, device):
     '''one eval-config model entry (all its step sizes) -> saved <label>[_k<k>].npz files'''
     model_cfg = load_config(m['config'])
     ev_m = {**ev, 'score_res': m.get('score_res', ev['score_res'])}
+    if m.get('boundary_condition'):
+        model_cfg['physics']['boundary_condition'] = m['boundary_condition']
+    substeps = m.get('substeps', 1)
+    model_cfg['physics']['domain']['dt'] /= substeps   # before the model is built: dt sets the Courant number input
     if m.get('precomputed'):
         runs = [(1, None)]
     else:
         model = load_model(model_cfg, device, m.get('weights'))
         runs = [(k, model) for k in m.get('k', [1])]
     for k, model in runs:
-        r = evaluate_model(model, model_cfg, data_cfg, ev_m, device, k=k, precomputed=m.get('precomputed'))
+        r = evaluate_model(model, model_cfg, data_cfg, ev_m, device, k=k, precomputed=m.get('precomputed'),
+                           substeps=substeps if model is not None else 1)
         label, name = (m['label'], m['label']) if k == 1 else (f"{m['label']} (k = {k})", f"{m['label']}_k{k}")
         out = os.path.join(out_dir, f'{name}.npz')
         np.savez(out, label=label, **r)

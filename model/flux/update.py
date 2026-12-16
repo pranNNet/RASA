@@ -2,7 +2,7 @@
 update.py
 
 Shared step after the network for RPA-C, RFA and BT-RASA-C: domain-edge faces, refluxing,
-the theta limiter (flux.limiter: theta), the conservative update and the floor.
+the parametrized flux limiter (flux.limiter: parametrized), the conservative update and the floor.
 conservative_forward is the forward pass all three call.
 
 Face arrays on a level with n x n cells:
@@ -14,7 +14,7 @@ import torch.nn.functional as F
 
 from model.consistency import build_levels, level_consistency, pool_mask, to_conservative
 from model.refinement import refinement_masks
-from model.flux.positivity import floor_to_model, theta_limit
+from model.flux.positivity import floor_to_model, parametrized_limit
 
 
 def with_edges(Fx_int, Fy_int, edges):
@@ -79,7 +79,7 @@ def edge_change(Fx, Fy, M, k):
 def conservative_forward(model, X0_raw, level_faces, return_levels=False, return_attn=False):
     '''
     Same inputs and outputs as RASA.forward, plus out['floor'] = floored cells per level,
-    out['theta'] = faces with theta < 1 per level (only with flux.limiter: theta) and
+    out['theta'] = faces with theta < 1 per level (only with flux.limiter: parametrized) and
     out['edge'] [B, 4] = change of the mean (over L0 cells) scaled conserved values that came through
     the domain edges this step (for the conservation check in evaluation).
     level_faces(X, M, cov, l, return_attn) -> interior Fx_int, Fy_int, attention list, edge faces (as with_edges)
@@ -94,24 +94,32 @@ def conservative_forward(model, X0_raw, level_faces, return_levels=False, return
     Ms = refinement_masks(levels=Xs, tol=cfg['refine']['tol'], w=cfg['refine']['dilation'],
                           B=cfg['refine'].get('block_size'))     # BT-RASA-C: block masks; RPA-C, RFA: None
 
-    X_new, levels, attn, floor, theta = [], [], [], [], []
-    edge = X0.new_zeros(X0.shape[0], 4)
+    assert fcfg.get('limiter') in (None, 'parametrized'), f"unknown flux.limiter {fcfg.get('limiter')}"
+
+    # 1. faces of every level (they depend only on the start-of-step states), coarse faces refluxed from raw fine faces
+    faces, covs, attn = [], [], []
     cov = torch.zeros_like(Ms[0])
     for l, (X, M) in enumerate(zip(Xs, Ms)):
         if l > 0:
             cov = pool_mask(Ms[l - 1] | cov)       # level-l cells under any finer level
-
         Fx_int, Fy_int, W, edges = level_faces(X, M, cov, l, return_attn)
         Fx, Fy = with_edges(Fx_int, Fy_int, edges)
         if l > 0:
-            Fx, Fy = reflux(Fx, Fy, Fx_f, Fy_f, cov)
+            Fx, Fy = reflux(Fx, Fy, *faces[l - 1], cov)
+        faces.append((Fx, Fy))
+        covs.append(cov)
+        attn.append(W)
+    ks = [model.a_inf * dom['dt'] / (2**l * dx) for l in range(len(Xs))]
 
-        k = model.a_inf * dom['dt'] / (2**l * dx)
-        if fcfg.get('limiter') == 'theta':     # refluxed faces were limited on the finer level and stay as they are
-            Fx, Fy, n_t = theta_limit(to_conservative(X, gamma), Fx, Fy, M, covered_faces(cov), k, gamma,
-                                      fcfg['theta_eps'])
-            theta.append(n_t)
-        Fx_f, Fy_f = Fx, Fy
+    # 2. limiter over all levels at once (a refluxed pair of fine faces and its coarse face share one theta)
+    if fcfg.get('limiter') == 'parametrized':
+        faces, theta = parametrized_limit([to_conservative(X, gamma) for X in Xs], faces, Ms, covs, ks, gamma,
+                                          fcfg['theta_eps'])
+
+    # 3. update
+    X_new, levels, floor = [], [], []
+    edge = X0.new_zeros(X0.shape[0], 4)
+    for l, (X, M, (Fx, Fy), k) in enumerate(zip(Xs, Ms, faces, ks)):
         x_new, (b, i, j), n = update_cells(X, Fx, Fy, M, k, gamma, fcfg['rho_min'], fcfg['p_min'])
         edge = edge + 4**l * edge_change(Fx, Fy, M, k) / dom['Nx']**2   # a level-l cell = 4^l L0 cells
         Xl = X.clone()
@@ -119,7 +127,6 @@ def conservative_forward(model, X0_raw, level_faces, return_levels=False, return
 
         X_new.append(Xl)
         levels.append((x_new, (b, i, j)))
-        attn.append(W)
         floor.append(n)
 
     Y0 = level_consistency(X_new, Ms, gamma, fill=fcfg.get('fill', 'bilinear'))[0]
@@ -127,7 +134,7 @@ def conservative_forward(model, X0_raw, level_faces, return_levels=False, return
     if not (return_levels or return_attn):
         return dX0
     out = {'levels': levels, 'masks': Ms, 'floor': floor, 'edge': edge}
-    if fcfg.get('limiter') == 'theta':
+    if fcfg.get('limiter') == 'parametrized':
         out['theta'] = theta
     if return_attn:
         out['attn'] = attn

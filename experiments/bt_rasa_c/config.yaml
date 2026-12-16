@@ -37,8 +37,8 @@ flux:   # conservative update (shared code with RPA-C and RFA: model/flux/)
   dissipation_hidden: 64   # width of the MLP (h_L + h_R, |h_L - h_R|) -> L (one 4 x 4 per axis). Starting guess
   dissipation_init: 0.1    # initial damping as a fraction of beta_max (L0, gas at rest, rho' = P' = 1). Proposal: ~0.1
   beta_max: 0.25           # cap on the damping a checkerboard sees, per axis (2D checkerboard factor 1 - 8 beta >= -1)
-  limiter: theta           # theta limiter on face fluxes before the update (null = off, floor only)
-  theta_eps: 1.0e-5        # theta keeps rho', P' >= theta_eps. Above the floor values, so the floor stays a backstop. Starting guess
+  limiter: parametrized    # parametrized flux limiter on face fluxes before the update (flux/positivity.py; null = off, floor only)
+  theta_eps: 1.0e-5        # the limiter keeps rho', P' >= theta_eps. Above the floor values, so the floor stays a backstop. Starting guess
   fill: bilinear           # coarse-to-fine fill in level consistency
   rho_min: 1.0e-6          # floor on rho' (last resort, counted in out['floor'])
   p_min: 1.0e-6            # floor on P'

@@ -133,11 +133,12 @@ def run_stage(model, stage_name,
     level_weight = train_cfg['loss']['level_weight']
     grad_weight = train_cfg['loss']['grad_weight']
     inv_k = train_cfg['loss'].get('inv_k_weight', False)     # LS-RASA gate 4: weight each step's loss by 1/k
+    G = train_cfg[stage_name].get('grad_steps', 1)           # last G steps of each batch trained, gradients through all G
     metric = 'val_loss' if stage_name =='stage1' else 'rollout_l1'
 
     # LS-RASA: k drawn per batch from 1..k_max; a window holds K_max calls at the largest step
     k_max = train_cfg[stage_name].get('k_max', 1)
-    frames = train_cfg[stage_name]['K_max'] * span(model, k_max)
+    frames = (train_cfg[stage_name]['K_max'] + G - 1) * span(model, k_max)   # K - 1 free steps + G trained steps
     k_val = k_max                                           # validation at the stage's largest step
 
     # LOAD DATA
@@ -215,7 +216,8 @@ def run_stage(model, stage_name,
                 grad_weight=grad_weight,
                 clip=train_cfg['optim']['grad_clip'],
                 kw=step_kw(model, k),
-                weight=1 / k if inv_k else 1.0
+                weight=1 / k if inv_k else 1.0,
+                G=G
             )
             if cuda:
                 torch.cuda.synchronize()
@@ -234,12 +236,12 @@ def run_stage(model, stage_name,
                 if cuda:
                     scalars['perf/peak_mem_GB'] = torch.cuda.max_memory_allocated() / 1e9
                 for k, v in parts.items():      # level0, level1, ..., log_rho, u, v, log_P, grad
-                    group = 'level_loss' if k.startswith('level') else 'physics_loss'
+                    group = 'level_loss' if k.startswith('level') else 'grad_steps_loss' if k.startswith('step') else 'physics_loss'
                     scalars[f'{group}/{k}'] = v
                 scalars.update({f'queries/level{l}': int(M.sum()) for l, M in enumerate(out['masks'])})
                 # conservative variants: floored cells per level (the only step that breaks conservation)
                 scalars.update({f'floor/level{l}': n for l, n in enumerate(out.get('floor', []))})
-                # BT-RASA-C (flux.limiter: theta): faces whose flux the theta limiter scaled down, per level
+                # BT-RASA-C (flux.limiter: parametrized): faces whose flux the limiter scaled down, per level
                 scalars.update({f'theta/level{l}': n for l, n in enumerate(out.get('theta', []))})
                 # LS models: blocks redone by E2 (only when e2.enabled, so normally empty in training)
                 scalars.update({f'e2/level{l}': sum(c[0] for c in cs if c) for l, cs in enumerate(out.get('e2', []))})
@@ -284,11 +286,14 @@ def run_stage(model, stage_name,
     return step
 
 def train_step(model, optimizer, scheduler, x, K, boundary_weight, level_weight, grad_weight, clip,
-               kw=None, weight=1.0):
+               kw=None, weight=1.0, G=1):
     '''
-    x [B, >= K+1, 4, N, N] raw frames, one model call apart. K-1 steps without grad, then one trained step.
+    x [B, >= K+G, 4, N, N] raw frames, one model call apart. K-1 steps without grad, then G trained steps chained
+    with gradients kept (each step's prediction is the next step's input), each scored against its true frame;
+    loss = mean over the G steps. G = 1 is plain pushforward.
     kw: model call arguments (LS models: {'k': k}), weight: loss weight (LS gate 4: 1/k)
-    -> loss, parts, grad norm before clipping, out
+    -> loss, parts (last step's, plus step<g> = each trained step's loss when G > 1), grad norm before clipping,
+       out (last step's)
     '''
     kw = kw or {}
     X = x[:, 0]
@@ -296,9 +301,16 @@ def train_step(model, optimizer, scheduler, x, K, boundary_weight, level_weight,
        for _ in range(K-1):
            X = X + model(X, **kw)
 
-    dX, out = model(X, return_levels=True, **kw)
-    loss, parts = per_level_loss(model, out, x[:, K], boundary_weight,
-                                 level_weight=level_weight, grad_weight=grad_weight, X_pred=X + dX)
+    loss, steps = 0.0, {}
+    for g in range(G):
+        dX, out = model(X, return_levels=True, **kw)
+        loss_g, parts = per_level_loss(model, out, x[:, K + g], boundary_weight,
+                                       level_weight=level_weight, grad_weight=grad_weight, X_pred=X + dX)
+        loss = loss + loss_g / G
+        steps[f'step{g + 1}'] = loss_g.item()
+        X = X + dX
+    if G > 1:
+        parts.update(steps)
     loss = weight * loss
 
     optimizer.zero_grad(set_to_none=True)

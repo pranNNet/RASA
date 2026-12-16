@@ -1,6 +1,7 @@
-# Physics tests config (evaluation/physics_tests.py): hand-made initial states, full rollouts, any model.
+# Physics tests config (evaluation/physics_tests.py): hand-made initial states, full rollouts, any model; data-frame
+# tests (symmetry, update_nonlinearity) on the dataset below (or --data <dataset config>).
 model: experiments/bt_rasa/config.yaml   # or pass --model. Weights from <model_save_dir>/model.pt (or weights: <file>)
-data: experiments/rasa/dataset_config.yaml   # symmetry test frames only
+data: experiments/rasa/dataset_config.yaml   # symmetry and update_nonlinearity frames only
 split: test
 out_dir: results/physics/                # results go to out_dir/<model name or label>/
 batch_size: 8                            # model: cases run together per rollout (CPU memory ~ batch_size x (steps + 1) x 4 N^2 x 4 bytes; null = all)
@@ -25,6 +26,15 @@ symmetry: null   # ablation and seed runs: off (full run: uncomment the block be
 #   samples: 3
 #   frames: [30, 60, 90]
 #   rollout_steps: 30
+update_nonlinearity: null   # off by default (full run: uncomment the block below). Stencil models only (local_update)
+# update_nonlinearity:                     # one-step split f(T) = f(T_flat) + J_flat (T - T_flat) + R on data frames
+#   samples: 3                             # first n samples of the split
+#   frames: [30, 60, 90]                   # start frames per sample (each needs the next frame as truth)
+#   n_cells: 1000                          # query cells sampled per level per frame
+#   seed: 0
+#   smooth_max: 0.02                       # smooth cell: |grad log rho'| and |grad log P'| both below this
+#   shock_threshold: 0.1                   # shock cell: |grad log P'| above this (eval_config shock.threshold)
+#   min_cells: 10                          # level and cell type with fewer cells: NaN
 odd_even:                                # Quirk: moving shock with a density kick on the centre line, aligned and at 45 degrees
   pressure_ratio: 10
   courant: 0.5

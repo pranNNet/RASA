@@ -8,17 +8,19 @@ assignments refinements level to each part of domain
 import torch
 import torch.nn.functional as F
 
-def grad_indicator(W):
+from model.stencil import ghost_pad
+
+def grad_indicator(W, bc='outflow'):
     '''
-    W [B, 4, n, n] primatives (log(rho), u, v, log(P)) 
+    W [B, 4, n, n] primatives (log(rho), u, v, log(P)), bc boundary condition (ghost_pad)
     ->
     g [B, n, n] |grad log
 
-    Central Diff. w/ outflow BCs (replicate padding)
+    Central Diff. with ghost cells (outflow: replicate padding, periodic: wrapped)
     - grid spacing independent
     '''
 
-    f = F.pad(W[:, [0, 3]], (1, 1, 1, 1), mode='replicate') # [B, 2, n+2, n+2]
+    f = ghost_pad(W[:, [0, 3]], 1, bc) # [B, 2, n+2, n+2]
 
     dx = (f[..., 2:, 1:-1] - f[..., :-2, 1:-1]) / 2 # [B, 2, n, n]
     dy = (f[..., 1:-1, 2:] - f[..., 1:-1, :-2]) / 2  # y along columns (dim 3, j)
@@ -28,11 +30,14 @@ def grad_indicator(W):
 # -------------------------------------- HELPERS --------------------------------------
 # Masks are bool [B, n, n]
 
-def dilate(r, k):
+def dilate(r, k, bc='outflow'):
    '''
    grow True regions by k//2 cells on every side
    - cell is true if any cell in k x k window is True
+   - periodic: the window wraps around the domain edges
    '''  
+   if bc == 'periodic':
+       return F.max_pool2d(ghost_pad(r.float()[:, None], k//2, bc), k, stride=1)[:, 0].bool()
    return F.max_pool2d(r.float()[:, None], k, stride=1, padding=k//2)[:, 0].bool()
 
 def up(r, s=2):
@@ -62,7 +67,7 @@ def block_waste(cell_masks, block_masks, B):
     cells = sum(int(M.sum()) for M in cell_masks)
     return blocks * B * B / cells
 
-def refinement_masks(levels, tol, w, indicator = 'lvf', B = None, extra = None):
+def refinement_masks(levels, tol, w, indicator = 'lvf', B = None, extra = None, bc = 'outflow'):
     '''
     levels: list of M primative arrays (fine -> coarse)
         - levels[l] : [B, 4, N/2^l, N/2^l]
@@ -72,6 +77,7 @@ def refinement_masks(levels, tol, w, indicator = 'lvf', B = None, extra = None):
        rounded up to whole B x B blocks of that level before the coarser level is built from it
     extra: LS-RASA large steps. List, one int per level: grow level l's refined region by extra[l]
        cells of level l (then 2 x 2 aligned) before rounding to blocks. None = v1.1 / BT-RASA
+    bc: boundary condition (outflow | periodic) for the indicator and every dilation
     ->
     masks: list of M bool arrays (fine -> coarse)
         - masks[l] : [B, N/2^l, N/2^l]
@@ -85,12 +91,12 @@ def refinement_masks(levels, tol, w, indicator = 'lvf', B = None, extra = None):
 
     # Pass 1: refine cells 
     for l in range(M - 1, 0, -1):
-        g = grad_indicator(levels[l])
+        g = grad_indicator(levels[l], bc)
 
         # only cells in this level's region can be refined
         mark = (g > tol) & region[l]
         # dilate as needed
-        mark = dilate(mark, 2 * w + 1)
+        mark = dilate(mark, 2 * w + 1, bc)
         # one level-l cell = 2x2 cells of level l-1
         region[l - 1] = up(mark)
 
@@ -98,14 +104,14 @@ def refinement_masks(levels, tol, w, indicator = 'lvf', B = None, extra = None):
     if extra:
         for l in range(M - 1):
             if extra[l] > 0:
-                region[l] = up(down(dilate(region[l], 2 * extra[l] + 1)))
+                region[l] = up(down(dilate(region[l], 2 * extra[l] + 1, bc)))
 
     # Pass 2: coursen as needed
     for l in range(M - 1):
         if B:
             region[l] = round_up(region[l], B)
         child = down(region[l]) # child region on parent's grid
-        region[l + 1] = region[l + 1] | dilate(child, 3) # cover child + 1-cell ring
+        region[l + 1] = region[l + 1] | dilate(child, 3, bc) # cover child + 1-cell ring
 
         if l + 1 < M - 1:
             # each cell of level must be whole cell of level above it

@@ -30,10 +30,18 @@ models:             # by family; pick families with --families (default: all). C
     - {label: BT-RASA-learned-values, config: experiments/ablations/learned_values/config.yaml}
     - {label: BT-RASA-no-level-input, config: experiments/ablations/no_level_input/config.yaml}
     - {label: BT-RASA-own-taps-9, config: experiments/ablations/own_taps_9/config.yaml}
+    - {label: BT-RASA-levels-1, config: experiments/ablations/levels_1/config.yaml}
+    - {label: BT-RASA-levels-2, config: experiments/ablations/levels_2/config.yaml}
+    - {label: BT-RASA-no-grad-loss, config: experiments/ablations/no_grad_loss/config.yaml}
+    - {label: BT-RASA-no-ring-k12, config: experiments/ablations/no_ring_k12/config.yaml, k: [1, 2]}   # k = 2 -> BT-RASA-no-ring-k12_k2.npz
+    - {label: BT-RASA-no-level-input-seed1, config: experiments/seeds/no_level_input_seed1/config.yaml}
+    - {label: BT-RASA-no-level-input-seed2, config: experiments/seeds/no_level_input_seed2/config.yaml}
+    - {label: BT-RASA-own-taps-9-seed1, config: experiments/seeds/own_taps_9_seed1/config.yaml}
   cons_rasa:        # conservative: also scores shock_dist, budget_err, floor
     - {label: RPA-C, config: experiments/rpac/config.yaml}
     - {label: RFA, config: experiments/rfa/config.yaml}
   # Optional entry keys: k: [1, 2] (models that take a step size), score_res: 64, weights: <file>,
+  # substeps: 2 (dt / 2, two calls per snapshot), boundary_condition: periodic (ghost cells wrap; default outflow),
   # precomputed: <folder of saved solver runs> (see evaluate.py). Example solver references:
   # solver:
   #   - {label: WENO 128, precomputed: results/solver/weno_128, config: experiments/bt_rasa/config.yaml}

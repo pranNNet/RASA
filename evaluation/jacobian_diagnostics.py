@@ -109,7 +109,8 @@ def levels_and_masks(model, X):
     '''raw X [1, 4, N, N] -> model-variable levels Xs and the model's own query masks Ms'''
     Xs = build_levels(model.to_model_vars(X), model.cfg['refine']['n_levels'], model.gamma)
     Ms = refinement_masks(Xs, model.cfg['refine']['tol'], model.cfg['refine']['dilation'],
-                          B=model.cfg['refine'].get('block_size'))   # BT-RASA: block-rounded, as in forward
+                          B=model.cfg['refine'].get('block_size'),   # BT-RASA: block-rounded, as in forward
+                          bc=getattr(model, 'bc', 'outflow'))
     return Xs, Ms
 
 def cell_taps(model, X, M):
@@ -120,7 +121,7 @@ def cell_taps(model, X, M):
         taps, idx, _ = gather_rings(X, M, None, rings=model.rings, gamma=model.gamma, spacing=model.spacing,
                                     own=model.own_taps)
         return taps, idx
-    taps, idx = gather_stencil(X, M)
+    taps, idx = gather_stencil(X, M, getattr(model, 'bc', 'outflow'))
     return taps[:, :getattr(model, 'own_taps', 17)], idx
 
 def tap_offsets(model):

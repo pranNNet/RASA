@@ -15,6 +15,9 @@ variants:            # base config plus overrides / weights ({name} = model name
   - {label: BT-RASA (stage 2), config: experiments/bt_rasa/config.yaml, weights: 'checkpoints/{name}/stage2_best.pt'}
   - {label: BT-RASA (stage 3), config: experiments/bt_rasa/config.yaml, weights: 'checkpoints/{name}/stage3_best.pt'}
   - {label: BT-RASA (frozen mean attention), config: experiments/bt_rasa/config.yaml, intervention: frozen_mean_attention}
+  - {label: BT-RASA (2 levels), config: experiments/bt_rasa/config.yaml, overrides: {refine.n_levels: 2}}
+  - {label: BT-RASA-seed1 (2 levels), config: experiments/seeds/bt_rasa_seed1/config.yaml, overrides: {refine.n_levels: 2}}
+  - {label: BT-RASA-seed2 (2 levels), config: experiments/seeds/bt_rasa_seed2/config.yaml, overrides: {refine.n_levels: 2}}
 
 figures:             # L1 vs snapshot; seed_groups: {label: [results files]}, runs: [results files]
   - name: four_levels
@@ -51,12 +54,32 @@ figures:             # L1 vs snapshot; seed_groups: {label: [results files]}, ru
     runs: [results/BT-RASA-learned-values.npz]
   - name: no_level_input
     title: No level index in the query
-    seed_groups: {BT-RASA: [results/BT-RASA.npz, results/BT-RASA-seed1.npz, results/BT-RASA-seed2.npz]}
-    runs: [results/BT-RASA-no-level-input.npz]
+    seed_groups: {BT-RASA: [results/BT-RASA.npz, results/BT-RASA-seed1.npz, results/BT-RASA-seed2.npz],
+                  no level input: [results/BT-RASA-no-level-input.npz, results/BT-RASA-no-level-input-seed1.npz,
+                                   results/BT-RASA-no-level-input-seed2.npz]}
   - name: own_taps_9
     title: 3 x 3 taps only
+    seed_groups: {BT-RASA: [results/BT-RASA.npz, results/BT-RASA-seed1.npz, results/BT-RASA-seed2.npz],
+                  3 x 3 taps: [results/BT-RASA-own-taps-9.npz, results/BT-RASA-own-taps-9-seed1.npz]}
+  - name: levels
+    title: Number of levels in training
     seed_groups: {BT-RASA: [results/BT-RASA.npz, results/BT-RASA-seed1.npz, results/BT-RASA-seed2.npz]}
-    runs: [results/BT-RASA-own-taps-9.npz]
+    runs: [results/BT-RASA-levels-1.npz, results/BT-RASA-levels-2.npz]
+  - name: two_levels_at_test_time
+    title: Three-level weights run on two levels
+    seed_groups: {BT-RASA: [results/BT-RASA.npz, results/BT-RASA-seed1.npz, results/BT-RASA-seed2.npz],
+                  BT-RASA on 2 levels: [results/ablations/BT-RASA (2 levels).npz,
+                                        results/ablations/BT-RASA-seed1 (2 levels).npz,
+                                        results/ablations/BT-RASA-seed2 (2 levels).npz]}
+    runs: [results/BT-RASA-levels-2.npz, results/BT-RASA-levels-1.npz]
+  - name: no_grad_loss
+    title: No gradient loss term
+    seed_groups: {BT-RASA: [results/BT-RASA.npz, results/BT-RASA-seed1.npz, results/BT-RASA-seed2.npz]}
+    runs: [results/BT-RASA-no-grad-loss.npz]
+  - name: no_ring_k12
+    title: No rings, trained on step sizes 1 and 2
+    seed_groups: {BT-RASA: [results/BT-RASA.npz, results/BT-RASA-seed1.npz, results/BT-RASA-seed2.npz]}
+    runs: [results/BT-RASA-no-ring-k12.npz, results/BT-RASA-no-ring-k12_k2.npz]
 
 sweeps:              # L1 at chosen snapshots vs time per snapshot
   - name: refinement_tolerance

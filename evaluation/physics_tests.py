@@ -1,10 +1,11 @@
 '''
 physics_tests.py
 
-Layer 2 of the evaluation suite: physics tests on hand-made initial states, for any model with forward(X) -> dX
-(raw primitives rho, u, v, P [B, 4, N, N]) and for saved solver runs (precomputed). The model runs the cases of a
-test together, batch_size cases per batch (config). Full nonlinear rollouts, no
-dataset except for the symmetry test. Axis 1 of a field is x, axis 2 is y. Results: out_dir/<label>/physics.npz
+Layer 2 of the evaluation suite: does the model get the physics right? Physics tests on hand-made initial states for
+any model with forward(X) -> dX (raw primitives rho, u, v, P [B, 4, N, N]) and for saved solver runs (precomputed),
+plus tests on data frames (symmetry, update nonlinearity). The model runs the cases of a test together, batch_size
+cases per batch (config). Full nonlinear rollouts, except the update nonlinearity test (one step). No dataset except
+for the symmetry and update nonlinearity tests; --data <dataset config> swaps their dataset. Axis 1 of a field is x, axis 2 is y. Results: out_dir/<label>/physics.npz
 and the figures below. Approach after the "dynamical tests" of Hakim & Masanam 2024.
 
 shock_speed.png    Planar shock (one wave only: the post-shock state follows from the Rankine-Hugoniot (RH) relations
@@ -30,6 +31,13 @@ odd_even.png       Quirk's odd-even test: a moving planar shock, grid-aligned an
                    decoupling / carbuncle. Read it against a solver's saved run of the same cases.
 jump_probe.png     Wiggle growth at jumps at rest (from the former damping_tests.py, unchanged): a flat jump stepped
                    clean and with tiny white noise; g = growth per step of the checkerboard part of the difference.
+update_nonlinearity.png  Stencil models only (local_update). On data frames, each query cell's one-step update splits as
+                   f(T) = f(T_flat) + J_flat (T - T_flat) + R, with T the cell's taps, T_flat all taps set to the
+                   centre value, J_flat the effective stencil there (jacobian_diagnostics) and R the nonlinear rest.
+                   Per level, smooth and shock cells: nonlinear share RMS |R| / RMS |f(T) - centre| and one-step error
+                   of the linear part only / of the full model, both against the true next frame (ratio > 1: the
+                   nonlinear part helps). Run on out-of-distribution data (--data) to see whether the learned
+                   nonlinearity carries over. Cells as the Jacobian diagnostics choose them.
 Implosion test (mirror symmetry with reflecting walls): needs wall boundaries, which the models do not have yet.
 
 Saved solver runs: --export-cases <dir> writes every hand-made initial state as <case>.npy [4, N, N] raw and
@@ -422,6 +430,70 @@ def symmetry_test(model, roll, frames, ph, cfg, device):
         sym_roll.append(rr)
     return {'sym_step': np.array(sym_step), 'sym_roll': np.array(sym_roll)}
 
+# ------------------------------------------------ update nonlinearity ------------------------------------------------
+def update_split(model, T, l):
+    '''taps T [Q, K, 4] (model variables) of level l -> f, lin, f0, each [Q, 4]: f = the model's new cell value f(T),
+    lin = f(T_flat) + J_flat (T - T_flat) its linear part about the flat state T_flat (all taps set to the centre
+    value), f0 = f(T_flat) (= the centre value for a model built on stencil differences). R = f - lin.'''
+    import torch
+    from evaluation.jacobian_diagnostics import effective_stencil
+    from model.stencil import CENTER
+    Tf = T[:, CENTER:CENTER + 1].expand_as(T).contiguous()
+    J = effective_stencil(model, Tf, l)                                    # [Q, 4, K, 4]
+    with torch.no_grad():
+        f, f0 = model.local_update(T, l)[0], model.local_update(Tf, l)[0]
+        return f, f0 + torch.einsum('qakb,qkb->qa', J, T - Tf), f0
+
+
+def nonlinearity_cells(model, data_cfg, sel, device='cpu'):
+    '''sel: split, samples, frames, n_cells, seed, smooth_max, shock_threshold. Frames and cells as the Jacobian
+    diagnostics (iter_frames; n_cells random query cells per level and frame, in the same random order)
+    -> yields per frame and level: l, T [Q, K, 4] taps, y [Q, 4] true next value of the cell, f, lin, f0 [Q, 4]
+    (update_split), typ [Q] (0 smooth: |grad log rho'| and |grad log P'| < smooth_max; 1 shock: |grad log P'| >
+    shock_threshold; 2 other)'''
+    import torch
+    from evaluation.jacobian_diagnostics import iter_frames, levels_and_masks, cell_taps, tap_grad
+    from model.consistency import build_levels
+    from model.stencil import CENTER
+    rng = np.random.default_rng(sel['seed'])
+    L, g = model.cfg['refine']['n_levels'], model.gamma
+    for _, _, X, true_next in iter_frames(sel, data_cfg, model.cfg['physics']['domain']['Nx'], device):
+        Xs, Ms = levels_and_masks(model, X)
+        Xt = torch.from_numpy(box_average(true_next, X.shape[-1], g).astype(np.float32))[None].to(device)
+        Ts = build_levels(model.to_model_vars(Xt), L, g)
+        for l in range(L):
+            taps, _ = cell_taps(model, Xs[l], Ms[l])
+            if len(taps) == 0:
+                continue
+            pick = torch.as_tensor(rng.choice(len(taps), min(sel['n_cells'], len(taps)), replace=False), device=device)
+            T, y = taps[pick], cell_taps(model, Ts[l], Ms[l])[0][pick][:, CENTER]
+            f, lin, f0 = update_split(model, T, l)
+            gR, gP = tap_grad(T, 0), tap_grad(T, 3)
+            typ = torch.where((gR < sel['smooth_max']) & (gP < sel['smooth_max']), 0,
+                              torch.where(gP > sel['shock_threshold'], 1, 2))
+            yield l, T, y, f, lin, f0, typ
+
+
+def nonlinearity_test(model, data_cfg, sel, device='cpu'):
+    '''-> nl_share [L, 2] RMS |R| / RMS |f(T) - centre|, nl_err_ratio [L, 2] RMS |lin - y| / RMS |f - y|, nl_cells [L, 2]
+    for smooth (0) and shock (1) cells (|.| = norm over the 4 model variables; NaN with fewer than sel['min_cells']
+    cells), nl_flat_max = largest |f(T_flat) - centre| (should be about 0)'''
+    from model.stencil import CENTER
+    L = model.cfg['refine']['n_levels']
+    acc, n, flat = np.zeros((L, 2, 4)), np.zeros((L, 2), int), 0.0     # acc: sums of |R|^2, |f - c|^2, |lin - y|^2, |f - y|^2
+    for l, T, y, f, lin, f0, typ in nonlinearity_cells(model, data_cfg, sel, device):
+        c, t = T[:, CENTER], typ.cpu().numpy()
+        sq = np.stack([((a - b) ** 2).sum(1).cpu().numpy() for a, b in ((f, lin), (f, c), (lin, y), (f, y))], 1)
+        for k in (0, 1):
+            acc[l, k] += sq[t == k].sum(0)
+            n[l, k] += (t == k).sum()
+        flat = max(flat, (f0 - c).norm(dim=1).max().item())
+    ok = n >= sel['min_cells']
+    with np.errstate(divide='ignore', invalid='ignore'):
+        share, err = np.sqrt(acc[..., 0] / acc[..., 1]), np.sqrt(acc[..., 2] / acc[..., 3])
+    return {'nl_share': np.where(ok, share, np.nan), 'nl_err_ratio': np.where(ok, err, np.nan), 'nl_cells': n,
+            'nl_flat_max': np.array(flat)}
+
 # ------------------------------------------------ odd-even (Quirk) ------------------------------------------------
 def kick_size(A, B, direction, band, width=6):
     '''clean A and kicked B raw [4, N, N] -> rms of log P (B) - log P (A) over the cells within band of the centre line
@@ -578,6 +650,9 @@ def run(roll, ph, cfg, model=None, device='cpu'):
         r.update(jump_probe(roll, cfg['jump_probe'], ph))
     if cfg.get('symmetry') and model is not None:
         r.update(symmetry_test(model, roll, symmetry_frames(cfg, ph), ph, cfg['symmetry'], device))
+    if cfg.get('update_nonlinearity') and hasattr(model, 'local_update'):
+        sel = {**cfg['update_nonlinearity'], 'split': cfg['split']}
+        r.update(nonlinearity_test(model, load_config(cfg['data']), sel, device))
     return r
 
 # ------------------------------------------------ figures ------------------------------------------------
@@ -653,6 +728,25 @@ def make_figures(r, out, cfg):
         fig.tight_layout()
         _save(fig, out, 'symmetry.png')
 
+    if 'nl_share' in r:
+        L = r['nl_share'].shape[0]
+        fig, axs = plt.subplots(1, 2, figsize=(9, 3.6))
+        for k, (name, mk) in enumerate([('smooth cells', 'o'), ('shock cells', 's')]):
+            x = np.arange(L) + (k - 0.5) * 0.2
+            axs[0].plot(x, r['nl_share'][:, k], mk, color=f'C{k}', label=name)
+            axs[1].plot(x, r['nl_err_ratio'][:, k], mk, color=f'C{k}', label=name)
+        axs[0].set(xlabel='level', ylabel='RMS nonlinear part / RMS update')
+        axs[0].set_ylim(bottom=0)
+        axs[1].axhline(1, color='k', lw=0.8, ls='--')
+        axs[1].set_yscale('log')
+        axs[1].set(xlabel='level', ylabel='one-step error: linear part / full model')
+        for ax in axs:
+            ax.set_xticks(range(L), [f'L{l}' for l in range(L)])
+            ax.legend()
+        fig.suptitle('Nonlinear part of the one-step update')
+        fig.tight_layout()
+        _save(fig, out, 'update_nonlinearity.png')
+
     if 'oe_size' in r:
         fig, ax = plt.subplots(figsize=(5, 3.6))
         for a, lab in enumerate(['grid-aligned shock', 'shock at 45°']):
@@ -687,9 +781,14 @@ if __name__ == '__main__':
     p.add_argument('--config', default='evaluation/configs/physics_tests.yaml')
     p.add_argument('--model', default=None, help='model config, overrides the one in --config')
     p.add_argument('--export-cases', default=None, help='write the initial states for a solver to this folder and stop')
+    p.add_argument('--data', default=None, help='dataset config for the data-frame tests (symmetry, update '
+                   'nonlinearity); results go to out_dir/<its folder name>/<label>/')
     args = p.parse_args()
 
     cfg = load_config(args.config)
+    if args.data:
+        from evaluation.evaluate import data_name
+        cfg = {**cfg, 'data': args.data, 'out_dir': os.path.join(cfg['out_dir'], data_name(args.data))}
     model_cfg = load_config(args.model or cfg['model'])
     ph = physics_of(model_cfg)
     if args.export_cases:

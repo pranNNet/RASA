@@ -27,6 +27,7 @@ class RASA(nn.Module):
         self.rho_inf = cfg['physics']['scale']['rho_inf']
         self.P_inf = cfg['physics']['scale']['P_inf']
         self.a_inf = (self.gamma * self.P_inf / self.rho_inf) ** 0.5
+        self.bc = cfg['physics'].get('boundary_condition', 'outflow')   # ghost cells: outflow | periodic
         self.out_scale = self.a_inf * cfg['physics']['domain']['dt'] / min(cfg['physics']['domain']['Ly'], cfg['physics']['domain']['Lx'])
 
         self.build_network(cfg)
@@ -98,7 +99,7 @@ class RASA(nn.Module):
         X [B, C, n, n], M [B, n, n] -> taps [Q, 17, C], (b, i, j), keep [Q] bool or None
         keep: which computed cells are written back (None = all). BT-RASA overrides this with tiles.
         '''
-        taps, idx = gather_stencil(X, M)
+        taps, idx = gather_stencil(X, M, self.bc)
         return taps, idx, None
 
     def chunked_update(self, taps, l, return_attn=False, dt=None):
@@ -155,7 +156,8 @@ class RASA(nn.Module):
             levels = Xs,
             tol = self.cfg['refine']['tol'],
             w = self.cfg['refine']['dilation'],
-            B = self.cfg['refine'].get('block_size')     # BT-RASA: None = per-cell masks
+            B = self.cfg['refine'].get('block_size'),    # BT-RASA: None = per-cell masks
+            bc = self.bc
         )
 
 
@@ -187,7 +189,7 @@ class RASA(nn.Module):
 
 
         # ---- Make the levels agree ----
-        Y0 = level_consistency(X_new, Ms, self.gamma)[0]
+        Y0 = level_consistency(X_new, Ms, self.gamma, bc=self.bc)[0]
 
         # ---- Return change of finest grid ----
         Y0_raw = self.from_model_vars(Y0)

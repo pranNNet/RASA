@@ -22,7 +22,7 @@ linear_check:        # linear_check.png: J's prediction vs the model's actual ch
   scales: [0.25, 1, 4]   # delta = the cell's real one-step change (next true frame - now) times each of these
 
 checkerboard_map:    # checkerboard_map.png: checkerboard growth of every query cell. null = skip
-  samples: [146, 149]  # dataset sample indices (not positions in the split)
+  samples: [113, 116]  # dataset sample indices (not positions in the split); 146, 149 before duplicate removal
   frames: [60]
 
 coupling:            # coupling.png: a cos mode in log P' through the full one-step map (JVP), on the frames above. null = skip

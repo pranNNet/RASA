@@ -38,6 +38,8 @@ knockout_groups:     # roles: heads switched off together, by model name. Entrie
 untrained_reference: true   # selectivity.png grey bands: a freshly initialised model of the same config (seed above)
 seed_runs:                  # selectivity.png faint markers: result folders (with heads.npz) of other seeds, by model name
   BT-RASA: [results/heads/BT-RASA-seed1, results/heads/BT-RASA-seed2]
+  BT-RASA-no-level-input: [results/heads/BT-RASA-no-level-input-seed1, results/heads/BT-RASA-no-level-input-seed2]
+  BT-RASA-own-taps-9: [results/heads/BT-RASA-own-taps-9-seed1]
 
 router_ablation: false  # ablation and seed runs: off (full head analysis: true).
 # router_ablation.png (zero, mean, resample; later layers frozen vs free). false = skip

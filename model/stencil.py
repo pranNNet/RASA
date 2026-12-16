@@ -13,22 +13,32 @@ OFFSETS = torch.tensor(
 )
 RING = torch.tensor([0] * 9 + [1] * 8) 
 CENTER = 4 # row 4 of query is (0, 0)
+PAD_MODE = {'outflow': 'replicate', 'periodic': 'circular'}   # physics.boundary_condition -> F.pad mode
 
 
-def gather_stencil(X, M):
+def ghost_pad(X, g, bc='outflow'):
     '''
-    X [B, C, n, n] level values, M [B, n, n] bool mask 
+    X [B, C, n, m] -> [B, C, n + 2g, m + 2g]: g ghost cells on every side (physics.boundary_condition)
+    - outflow: each ghost cell copies the nearest edge cell (zero gradient)
+    - periodic: ghost cells are the cells from the opposite side (the domain wraps)
+    '''
+    return F.pad(X, (g, g, g, g), mode=PAD_MODE[bc])
+
+
+def gather_stencil(X, M, bc='outflow'):
+    '''
+    X [B, C, n, n] level values, M [B, n, n] bool mask, bc boundary condition (ghost_pad)
     ->
     taps [Q, 17, C], (b, i, j) each [Q]
 
     - Q = number of 'True' cells in M, in row-major order (same as M.nonzero)
     - dense build: pad once by 2 with edge values, take 17 shifted slices, then keep the masked cells.
-      Edge padding = the old index clamp (cells past the edge read the nearest edge cell).
+      Edge padding (outflow) = the old index clamp (cells past the edge read the nearest edge cell).
     '''
     b, i, j = M.nonzero(as_tuple=True)      # [Q] each
     nx, ny = X.shape[-2:]
 
-    Xp = F.pad(X, (2, 2, 2, 2), mode='replicate').permute(0, 2, 3, 1)    # [B, nx+4, ny+4, C]
+    Xp = ghost_pad(X, 2, bc).permute(0, 2, 3, 1)                       # [B, nx+4, ny+4, C]
     dense = torch.stack([Xp[:, 2 + di: 2 + di + nx, 2 + dj: 2 + dj + ny]
                          for di, dj in OFFSETS.tolist()], dim=-2)       # [B, nx, ny, 17, C]
     return dense[M], (b, i, j)
@@ -36,11 +46,12 @@ def gather_stencil(X, M):
 
 
 
-def gather_tiles(X, M, B, pad=1, g=2):
+def gather_tiles(X, M, B, pad=1, g=2, bc='outflow'):
     '''
     BT-RASA: gather every active B x B block of a level as one tile with g ghost cells.
     X [Bt, C, n, n] level values, M [Bt, n, n] bool mask, B block size,
-    pad: block count rounded up to a multiple of pad (fixed shapes), g ghost cells (2 for 17 taps)
+    pad: block count rounded up to a multiple of pad (fixed shapes), g ghost cells (2 for 17 taps),
+    bc boundary condition (ghost_pad)
     ->
     taps [nb * B * B, 17, C], (b, i, j) each [nb * B * B], keep [nb * B * B] bool
 
@@ -61,7 +72,7 @@ def gather_tiles(X, M, B, pad=1, g=2):
     s, bi, bj = (torch.cat([t, t[:1].expand(n_pad)]) for t in (s, bi, bj))
 
     # pad once, then one strided view: tile (p, q) covers cells pB - g ... pB + B + g - 1
-    Xp = F.pad(X, (g, g, g, g), mode='replicate')
+    Xp = ghost_pad(X, g, bc)
     tiles = Xp.unfold(2, T, B).unfold(3, T, B)[s, :, bi, bj]   # [nb, C, T, T]
 
     # 17 shifted B x B views of each tile
