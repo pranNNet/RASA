@@ -1,5 +1,6 @@
 # LS-RASA training config. Same as experiments/rasa/train_config.yaml except
-# k_max per stage (variable step), loss.inv_k_weight and the pushforward lengths. All values are guesses.
+# k_max per stage (variable step), loss.inv_k_weight and the pushforward lengths. Round 2 settings (2026-12-16):
+# stage learning rates 5e-4 / 1e-4 / 1e-4, early stopping off (patience = max_epochs), grad_weight 0, 30 validation steps.
 # A window holds K_max * k_max frames (x 4 with subcycling), so samples need at least that many snapshots + 1.
 
 data:
@@ -20,7 +21,7 @@ optim:
 loss:
   boundary_weight: 2.0
   level_weight: [1, 1.5, 2]
-  grad_weight: 0.5
+  grad_weight: 0.0
   inv_k_weight: false     # gate 4: true weights each step's loss by 1/k
 
 # Each batch draws K (pushforward calls) in 1..K_max and k (step in snapshots) in 1..k_max.
@@ -28,25 +29,27 @@ loss:
 stage1:
   K_max: 1
   k_max: 1
-  lr: 1.0e-4
+  lr: 5.0e-4
   max_epochs: 200
-  patience: 10
+  patience: 200
 stage2:
   K_max: 4
   k_max: 2
-  lr: 2.0e-4
+  k_sampling: uniform   # uniform: P(k) = 1 / k_max | proportional: P(k) proportional to k
+  lr: 1.0e-4
   max_epochs: 60
-  patience: 10
+  patience: 60
 stage3:
   K_max: 4      # 8 in BT-RASA; lowered so a window is 16 frames at k = 4 (64 with subcycling)
   k_max: 4
-  lr: 2.0e-4
+  k_sampling: uniform
+  lr: 1.0e-4
   max_epochs: 60
-  patience: 10
+  patience: 60
 
 val:
   every_epochs: 1
-  rollout_steps: 10   # model calls; needs rollout_steps * k_max (x 4 with subcycling) snapshots per val sample
+  rollout_steps: 30   # model calls; needs rollout_steps * k_max (x 4 with subcycling) snapshots per val sample
 
 log:
   tensorboard_dir: runs/

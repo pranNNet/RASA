@@ -31,6 +31,19 @@ MODELS = {'RASA': RASA, 'RPA': RPA,
           'LS-RASA': LSRASA}   # model_cfg['type'] -> class
 
 # Helper
+def sample_k(k_max, how='uniform', generator=None):
+    '''
+    step k (snapshots per call) for one batch, from 1..k_max (LS-RASA).
+    how: uniform (P(k) = 1 / k_max) | proportional (P(k) = k / sum(1..k_max): larger steps drawn more often)
+    '''
+    if how == 'uniform':
+        w = torch.ones(k_max)
+    elif how == 'proportional':
+        w = torch.arange(1, k_max + 1, dtype=torch.float)
+    else:
+        raise ValueError(f'k_sampling must be uniform or proportional, not {how}')
+    return int(torch.multinomial(w, 1, generator=generator)) + 1
+
 def span(model, k):
     '''
     snapshots covered by one model call at step k (LS-RASA). Other models: k = 1, span 1.
@@ -138,6 +151,7 @@ def run_stage(model, stage_name,
 
     # LS-RASA: k drawn per batch from 1..k_max; a window holds K_max calls at the largest step
     k_max = train_cfg[stage_name].get('k_max', 1)
+    k_sampling = train_cfg[stage_name].get('k_sampling', 'uniform')
     frames = (train_cfg[stage_name]['K_max'] + G - 1) * span(model, k_max)   # K - 1 free steps + G trained steps
     k_val = k_max                                           # validation at the stage's largest step
 
@@ -198,7 +212,7 @@ def run_stage(model, stage_name,
         for x in train_DL:
             
             K = int(torch.randint(1, train_cfg[stage_name]['K_max'] + 1, ()))
-            k = int(torch.randint(1, k_max + 1, ()))
+            k = sample_k(k_max, k_sampling)
             x = x[:, ::span(model, k)]                      # frames one model call apart
             cuda = device == 'cuda'
             if cuda:
