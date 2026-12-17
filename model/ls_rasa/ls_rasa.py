@@ -54,7 +54,9 @@ class LSRASA(BTRASA):
         r = self.cfg['refine']
         if not self.cfg.get('step', {}).get('grow_masks', True):    # ablation: BT-RASA's masks
             return refinement_masks(Xs, r['tol'], r['dilation'], B=r['block_size'])
-        extra = [math.ceil(float(courant(X, l, dt, self.a_inf, self.dx).max())) for l, X in enumerate(Xs)]
+        # non-finite Courant numbers (a blown-up state) count as 0, so the NaN reaches the caller as in BT-RASA
+        extra = [math.ceil(float(courant(X, l, dt, self.a_inf, self.dx).nan_to_num(0., 0., 0.).max()))
+                 for l, X in enumerate(Xs)]
         return refinement_masks(Xs, r['tol'], r['dilation'], B=r['block_size'], extra=extra)
 
     def level_step(self, X, M, l, dt, return_attn=False):

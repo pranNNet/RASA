@@ -1,0 +1,11 @@
+# Test-only dataset for the generalisation tests (plans/generalisation_tests_plan.md): the 15 test initial states rerun to 240 frames, outflow edges.
+# Same format as experiments/rasa/dataset_config.yaml. Used through --data (evaluate.py, physics_tests.py).
+raw_files:             # your solver's output files for this set (names to fill in), -> sample_000 ... sample_014
+  - data/extrapolation/time_extrapolation/raw.h5
+sample_dir: data/extrapolation/time_extrapolation/samples
+gamma: 1.4
+step_stride: 1         # model step in snapshots (snapshot = 5 * 5e-4 = 0.0025)
+split:                 # every sample is a test sample
+  train: 0
+  val: 0
+  test: 15
