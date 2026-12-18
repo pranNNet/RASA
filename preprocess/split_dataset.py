@@ -2,7 +2,7 @@
 split_dataset.py
 - seperates a parc-gym dataset.h5 file into seperate sample.h5 files
     - works with multiple dataset.h5 files to make a unified dataset of sample files
-- Run: python split_dataset.py data_config.yaml"""
+- Run: python -m preprocess.split_dataset dataset_config.yaml"""
 '''
 import os
 import sys
