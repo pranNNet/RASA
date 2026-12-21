@@ -40,6 +40,10 @@ models:             # by family; pick families with --families (default: all). C
   cons_rasa:        # conservative: also scores shock_dist, budget_err, floor
     - {label: RPA-C, config: experiments/rpac/config.yaml}
     - {label: RFA, config: experiments/rfa/config.yaml}
+  bt_rasa_round_2:
+    - {label: BT-RASA-multi-step-gradients, config: experiments/ablations/multi_step_gradients/config.yaml}
+    - {label: BT-RASA-long-pushforward, config: experiments/ablations/long_pushforward/config.yaml}
+    - {label: BT-RASA-area-level-weights, config: experiments/ablations/area_level_weights/config.yaml}
   # Optional entry keys: k: [1, 2] (models that take a step size), score_res: 64, weights: <file>,
   # substeps: 2 (dt / 2, two calls per snapshot), boundary_condition: periodic (ghost cells wrap; default outflow),
   # precomputed: <folder of saved solver runs> (see evaluate.py). Example solver references:

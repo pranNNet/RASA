@@ -46,6 +46,8 @@ execution:
   chunk_size: 131072  # cells per network pass. Keep a multiple of block_size^2. 33 taps use ~2x the memory of 17 (guess)
   checkpoint: false
   block_pad: 64
+  cuda_graphs: false  # true: inference calls (eval, no grad, GPU) replay fixed-shape parts as CUDA graphs. Same outputs
+  compile: false      # true: torch.compile (dynamic shapes) of the network pass, inference and training. Rounding-level differences
 
 physics:
   gamma: 1.4

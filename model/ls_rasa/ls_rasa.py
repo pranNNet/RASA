@@ -21,7 +21,7 @@ import torch
 from model.bt_rasa.bt_rasa import BTRASA
 from model.consistency import build_levels, level_consistency
 from model.refinement import refinement_masks
-from model.stencil import RING_SPACING, gather_rings, ring_offsets
+from model.stencil import RING_SPACING, gather_rings, ring_offsets, ring_sources
 from model.ls_rasa.check_redo import block_fail, fail_cells
 
 
@@ -45,19 +45,39 @@ class LSRASA(BTRASA):
 
     def gather(self, X, M):
         '''ring-stencil tiles: taps [Q, K, 4] (K = 33 by default), (b, i, j), keep'''
+        sources = None
+        if self.graphs_on(X):   # execution.cuda_graphs: the ring sources (context levels, upsampled, padded) as a graph
+            sources = self.graphed(('ring_sources', tuple(X.shape)),
+                                   lambda x: ring_sources(x, self.rings, self.gamma, self.spacing), X)
         return gather_rings(X, M, self.cfg['refine']['block_size'],
                          pad=self.cfg.get('execution', {}).get('block_pad', 1),
-                         rings=self.rings, gamma=self.gamma, spacing=self.spacing, own=self.own_taps)
+                         rings=self.rings, gamma=self.gamma, spacing=self.spacing, own=self.own_taps, sources=sources)
 
-    def masks(self, Xs, dt):
-        '''block masks; level l's refined region grown by ceil(max Courant number over dt) cells of l (unless step.grow_masks false)'''
+    def courant_max(self, Xs, dt):
+        '''-> [L] max Courant number over dt per level; non-finite ones (a blown-up state) count as 0, so the NaN
+        reaches the caller as in BT-RASA'''
+        return torch.stack([courant(X, l, dt, self.a_inf, self.dx).nan_to_num(0., 0., 0.).max()
+                            for l, X in enumerate(Xs)])
+
+    def levels_and_courant(self, X0_raw, dt):
+        '''X0_raw [B, 4, Nx, Ny] raw primitives -> Xs levels (model variables, finest first), courant_max(Xs, dt)'''
+        Xs = build_levels(self.to_model_vars(X0_raw), self.cfg['refine']['n_levels'], self.gamma)
+        return Xs, self.courant_max(Xs, dt)
+
+    def masks(self, Xs, dt, cmax=None, graphs=False):
+        '''
+        block masks; level l's refined region grown by ceil(max Courant number over dt) cells of l (unless step.grow_masks false)
+        cmax: courant_max(Xs, dt) if already computed; graphs: build the masks as a CUDA graph (one per growth)
+        '''
         r = self.cfg['refine']
-        if not self.cfg.get('step', {}).get('grow_masks', True):    # ablation: BT-RASA's masks
-            return refinement_masks(Xs, r['tol'], r['dilation'], B=r['block_size'])
-        # non-finite Courant numbers (a blown-up state) count as 0, so the NaN reaches the caller as in BT-RASA
-        extra = [min(math.ceil(float(courant(X, l, dt, self.a_inf, self.dx).nan_to_num(0., 0., 0.).max())), X.shape[-1])
-                for l, X in enumerate(Xs)]
-        return refinement_masks(Xs, r['tol'], r['dilation'], B=r['block_size'], extra=extra)
+        extra = None    # step.grow_masks false (ablation): BT-RASA's masks
+        if self.cfg.get('step', {}).get('grow_masks', True):
+            cmax = self.courant_max(Xs, dt) if cmax is None else cmax
+            extra = [math.ceil(c) for c in cmax.tolist()]           # one GPU -> CPU sync for all levels
+        build = lambda *X: refinement_masks(list(X), r['tol'], r['dilation'], B=r['block_size'], extra=extra)
+        if graphs:
+            return self.graphed(('masks', tuple(Xs[0].shape), tuple(extra or ())), build, *Xs)
+        return build(*Xs)
 
     def level_step(self, X, M, l, dt, return_attn=False):
         '''
@@ -70,15 +90,16 @@ class LSRASA(BTRASA):
             return X, (X.new_zeros(0, 4), (b, i, j)), [], []
 
         x, W = self.chunked_update(taps, l, return_attn, dt=dt)
+        k = keep.nonzero(as_tuple=True)[0]      # one GPU -> CPU sync, not one per boolean index
         Xl = X.clone()
-        Xl[b[keep], :, i[keep], j[keep]] = x[keep]
+        Xl[b[k], :, i[k], j[k]] = x[k]
 
         redo = []
         if self.cfg.get('redo', {}).get('enabled') and not self.training:
             Xl, redo = self.check_redo(X, Xl, M, taps, (b, i, j), keep, l, dt)
 
-        b, i, j = b[keep], i[keep], j[keep]
-        return Xl, (Xl[b, :, i, j], (b, i, j)), [w[keep] for w in W], redo
+        b, i, j = b[k], i[k], j[k]
+        return Xl, (Xl[b, :, i, j], (b, i, j)), [w[k] for w in W], redo
 
     def check_redo(self, X, Xl, M, taps, idx, keep, l, dt):
         '''
@@ -146,9 +167,14 @@ class LSRASA(BTRASA):
         '''
         L, dt = self.cfg['refine']['n_levels'], k * self.dt0
         sub = self.cfg.get('step', {}).get('subcycle', False)
-        X0_raw, X0 = X0, self.to_model_vars(X0)
-        Xs = build_levels(X0, L, self.gamma)
-        Ms = self.masks(Xs, (2 ** (L - 1) if sub else 1) * dt)     # built once, so they cover the whole call
+        X0_raw, mdt = X0, (2 ** (L - 1) if sub else 1) * dt      # masks are built once, so they cover the whole call
+        graphs = self.graphs_on(X0_raw) and not sub     # execution.cuda_graphs (subcycling stays eager)
+        if graphs:
+            Xs, cmax = self.graphed(('levels_courant', tuple(X0_raw.shape), mdt),
+                                    lambda x: self.levels_and_courant(x, mdt), X0_raw)
+        else:
+            Xs, cmax = build_levels(self.to_model_vars(X0_raw), L, self.gamma), None
+        Ms = self.masks(Xs, mdt, cmax, graphs)
 
         if sub:
             X_new, levels, attn, redo = self.subcycle(Xs, Ms, dt, return_attn)
@@ -161,8 +187,13 @@ class LSRASA(BTRASA):
                 attn.append(W)
                 redo.append([f])
 
-        Y0 = level_consistency(X_new, Ms, self.gamma)[0]
-        dX0 = self.from_model_vars(Y0) - X0_raw
+        change = lambda Xn, M, X0r: self.from_model_vars(level_consistency(list(Xn), list(M), self.gamma)[0]) - X0r
+        if graphs:
+            n = len(X_new)
+            dX0 = self.graphed(('change', tuple(X0_raw.shape)), lambda *a: change(a[:n], a[n:2 * n], a[-1]),
+                               *X_new, *Ms, X0_raw)
+        else:
+            dX0 = change(X_new, Ms, X0_raw)
         if not (return_levels or return_attn):
             return dX0
         out = {'levels': levels, 'masks': Ms, 'redo': redo}

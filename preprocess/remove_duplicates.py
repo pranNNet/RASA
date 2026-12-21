@@ -2,7 +2,7 @@
 remove_duplicates.py
 - deletes sample files whose solution array u is identical to an earlier sample's, then renames the remaining
   files so the indices are contiguous again (order kept; the first copy of each sample is the one kept)
-- run after split_dataset.py. Run: python -m preprocess.remove_duplicates data_config.yaml [--dry-run]
+- Run: python -m preprocess.remove_duplicates data_config.yaml [--dry-run]
 '''
 import glob
 import hashlib

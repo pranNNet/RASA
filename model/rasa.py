@@ -102,6 +102,59 @@ class RASA(nn.Module):
         taps, idx = gather_stencil(X, M, self.bc)
         return taps, idx, None
 
+    def graphs_on(self, X):
+        '''
+        execution.cuda_graphs: replay fixed-shape parts of an inference call as CUDA graphs (one launch instead of
+        hundreds). Only in eval mode, without gradients, on the GPU. Same kernels as eager, so the same numbers.
+        Graphs read the weights where they sit: load_state_dict is fine, but move the model (.to) before the first call.
+        '''
+        return (self.cfg.get('execution', {}).get('cuda_graphs', False) and X.is_cuda
+                and not self.training and not torch.is_grad_enabled())
+
+    def graphed(self, key, fn, *inputs):
+        '''
+        fn(*inputs) replayed from a CUDA graph, captured on the first call with this key.
+        key must fix everything fn depends on besides the inputs (shapes, level, dt).
+        inputs: tensors, copied into the graph's own input tensors on every call.
+        -> fn's output (tensor or nested lists / tuples of tensors), cloned so the next replay cannot overwrite it
+        '''
+        if not hasattr(self, '_graphs'):
+            self._graphs, self._graph_pool = {}, torch.cuda.graph_pool_handle()   # one memory pool for all graphs
+        if key not in self._graphs:
+            static = [x.clone() for x in inputs]
+            side = torch.cuda.Stream()                          # warm-up off the main stream, as capture requires
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                for _ in range(3):
+                    fn(*static)
+            torch.cuda.current_stream().wait_stream(side)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=self._graph_pool):
+                out = fn(*static)
+            self._graphs[key] = (g, static, out)
+        g, static, out = self._graphs[key]
+        for s, x in zip(static, inputs):
+            s.copy_(x)
+        g.replay()
+        clone = lambda o: o.clone() if torch.is_tensor(o) else type(o)(clone(v) for v in o)
+        return clone(out)
+
+    def network(self, return_attn=False):
+        '''
+        the per-cell network pass: local_update, or with execution.compile its torch.compile (dynamic shapes, one
+        compile for every cell count; built on first use). On the GPU, in inference and training (forward and
+        backward); attention-map calls and execution.checkpoint chunks stay eager. It fuses kernels, so outputs and
+        gradients differ from eager by rounding (about 1e-6 relative per call).
+        '''
+        if not (self.cfg.get('execution', {}).get('compile', False) and not return_attn
+                and next(self.parameters()).is_cuda):
+            return self.local_update
+        if not hasattr(self, '_compiled'):
+            import os
+            os.environ.setdefault('TRITON_DEFAULT_FP_FUSION', '1')   # pin Triton 3.9's default (multiply-add fusion on)
+            self._compiled = torch.compile(self.local_update, dynamic=True)
+        return self._compiled
+
     def chunked_update(self, taps, l, return_attn=False, dt=None):
         '''
         local_update in chunks of execution.chunk_size cells (none set = one chunk).
@@ -114,12 +167,18 @@ class RASA(nn.Module):
         ckpt = ex.get('checkpoint', False) and torch.is_grad_enabled() and not return_attn
         kw = {} if dt is None else {'dt': dt}
 
+        graphs = self.graphs_on(taps) and not return_attn
+        net = self.network(return_attn)
+
         xs, Ws = [], []
         for t in taps.split(size):
             if ckpt:
                 x, W = checkpoint(self.local_update, t, l, use_reentrant=False, **kw)
+            elif graphs:    # one graph per level, chunk shape and dt
+                x, W = self.graphed(('local_update', l, tuple(t.shape), dt, net is getattr(self, '_compiled', None)),
+                                    lambda t_: net(t_, l, **kw)[0], t), []
             else:
-                x, W = self.local_update(t, l, return_attn, **kw)
+                x, W = net(t, l, return_attn, **kw)
             xs.append(x)
             Ws.append(W)
 
@@ -127,6 +186,29 @@ class RASA(nn.Module):
         W = [torch.cat(w) for w in zip(*Ws)]
         return torch.cat(xs), W
 
+
+    def levels_and_masks(self, X0_raw):
+        '''
+        X0_raw [B, 4, Nx, Ny] raw primitives -> Xs levels (model variables, finest first), Ms refinement masks
+        '''
+        # convert primatives to log: U (log(rho), u, v, log(P)), then the coarse levels Xs[l] [B, 4, n/2^l, n/2^l]
+        Xs = build_levels(self.to_model_vars(X0_raw), self.cfg['refine']['n_levels'], self.gamma)
+        Ms = refinement_masks(
+            levels = Xs,
+            tol = self.cfg['refine']['tol'],
+            w = self.cfg['refine']['dilation'],
+            B = self.cfg['refine'].get('block_size'),    # BT-RASA: None = per-cell masks
+            bc = self.bc
+        )
+        return Xs, Ms
+
+    def change(self, X_new, Ms, X0_raw):
+        '''
+        X_new updated levels, Ms masks, X0_raw input -> dX0 [B, 4, Nx, Ny]: level consistency, then the change of
+        the finest grid in raw primitives
+        '''
+        Y0 = level_consistency(list(X_new), list(Ms), self.gamma, bc=self.bc)[0]
+        return self.from_model_vars(Y0) - X0_raw
 
     def forward(self, X0, return_levels=False, return_attn=False):
         '''
@@ -144,21 +226,12 @@ class RASA(nn.Module):
                             (only if return_attn)
 
         '''
-        #convert primatives to log: U (log(rho), u, v, log(P))
         X0_raw = X0
-        X0 = self.to_model_vars(X0_raw)
-        
-        # ---- Build the coarse levels ----
-        Xs = build_levels(X0, self.cfg['refine']['n_levels'], self.gamma) # Xs[l] [B, 4, n/2^l, n/2^l]
-
-        # ---- Build refinement masks ----
-        Ms = refinement_masks(
-            levels = Xs,
-            tol = self.cfg['refine']['tol'],
-            w = self.cfg['refine']['dilation'],
-            B = self.cfg['refine'].get('block_size'),    # BT-RASA: None = per-cell masks
-            bc = self.bc
-        )
+        graphs = self.graphs_on(X0_raw)     # execution.cuda_graphs: levels + masks and the end of the call as graphs
+        if graphs:
+            Xs, Ms = self.graphed(('levels_masks', tuple(X0_raw.shape)), self.levels_and_masks, X0_raw)
+        else:
+            Xs, Ms = self.levels_and_masks(X0_raw)
 
 
         # ---- one network pass per level ----
@@ -178,8 +251,9 @@ class RASA(nn.Module):
             # x_new, W = self.local_update(taps, l, return_attn)     # [Q, 4]
             x_new, W = self.chunked_update(taps, l, return_attn)     # [Q, 4]
             if keep is not None:    # drop computed cells that are not this level's (tiles)
-                x_new, b, i, j = x_new[keep], b[keep], i[keep], j[keep]
-                W = [w[keep] for w in W]
+                k = keep.nonzero(as_tuple=True)[0]      # one GPU -> CPU sync, not one per boolean index
+                x_new, b, i, j = x_new[k], b[k], i[k], j[k]
+                W = [w[k] for w in W]
             Xl = X.clone()
             Xl[b, :, i, j] = x_new
 
@@ -188,12 +262,13 @@ class RASA(nn.Module):
             attn.append(W)
 
 
-        # ---- Make the levels agree ----
-        Y0 = level_consistency(X_new, Ms, self.gamma, bc=self.bc)[0]
-
-        # ---- Return change of finest grid ----
-        Y0_raw = self.from_model_vars(Y0)
-        dX0 = Y0_raw - X0_raw
+        # ---- Make the levels agree, return the change of the finest grid ----
+        if graphs:
+            n = len(X_new)
+            dX0 = self.graphed(('change', tuple(X0_raw.shape)), lambda *a: self.change(a[:n], a[n:2 * n], a[-1]),
+                               *X_new, *Ms, X0_raw)
+        else:
+            dX0 = self.change(X_new, Ms, X0_raw)
         if not (return_levels or return_attn):
             return dX0
         out = {'levels': levels, 'masks': Ms}

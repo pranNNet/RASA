@@ -394,10 +394,12 @@ def mode(m, N, device):
     return torch.cos(2 * np.pi * (m[0] * i[:, None] + m[1] * i[None, :]) / N)
 
 def fourier_coef(Y, m):
-    '''Y [..., N, N] numpy -> complex coefficient of exp(2 pi i (m_x i + m_y j) / N): A for A cos(...)'''
+    '''Y [..., N, N] numpy -> complex coefficient of exp(2 pi i (m_x i + m_y j) / N): A for A cos(...). A mode that is its
+    own conjugate (each of m_x, m_y is 0 or N/2, e.g. the Nyquist mode) has a single Fourier term, so its factor is 1, not 2'''
     N = Y.shape[-1]
     i = np.arange(N)
-    return 2 / N ** 2 * (Y * np.exp(-2j * np.pi * (m[0] * i[:, None] + m[1] * i[None, :]) / N)).sum((-2, -1))
+    c = 1 if (2 * m[0]) % N == 0 and (2 * m[1]) % N == 0 else 2
+    return c / N ** 2 * (Y * np.exp(-2j * np.pi * (m[0] * i[:, None] + m[1] * i[None, :]) / N)).sum((-2, -1))
 
 def coupling(model, frames, cp):
     '''Cross-mode coupling: a cos mode in log P' (cp['modes'] cycles per domain, even numbers) pushed through the full

@@ -41,7 +41,7 @@ update_nonlinearity.png  Stencil models only (local_update). On data frames, eac
 Implosion test (mirror symmetry with reflecting walls): needs wall boundaries, which the models do not have yet.
 
 Saved solver runs: --export-cases <dir> writes every hand-made initial state as <case>.npy [4, N, N] raw and
-cases.yaml (case -> steps). The solver steps each one and saves <case>.npy [steps + 1, 4, N, N] (one entry per
+cases.yaml (N, L, dt = one snapshot, gamma, bc, case -> steps). The solver steps each one and saves <case>.npy [steps + 1, 4, N, N] (one entry per
 snapshot) in a folder named in the config's precomputed list; it then runs through the same measurements.
 Symmetry is skipped for saved runs.
 
@@ -795,7 +795,8 @@ if __name__ == '__main__':
         cases = {}
         run(export_roller(args.export_cases, cases), ph, cfg)
         with open(os.path.join(args.export_cases, 'cases.yaml'), 'w') as fh:
-            yaml.safe_dump({'N': ph['N'], 'L': ph['L'], 'dt': ph['dt'], 'gamma': ph['gamma'], 'steps': cases}, fh)
+            yaml.safe_dump({'N': ph['N'], 'L': ph['L'], 'dt': ph['dt'], 'gamma': ph['gamma'],
+                            'bc': model_cfg['physics'].get('boundary_condition', 'outflow'), 'steps': cases}, fh)
         print(f'wrote {len(cases)} cases to', args.export_cases)
     else:
         import torch

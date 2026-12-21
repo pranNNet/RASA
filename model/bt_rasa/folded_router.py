@@ -16,6 +16,15 @@ import torch.nn as nn
 
 from model.attention import CrossAttention
 
+def per_head(x, W):
+    '''
+    x [Q, H, a], W [H, a, b] -> [Q, H, b]: out[q, h] = x[q, h] @ W[h] (einsum 'qha,hab->qhb')
+    Done as one matmul with the block-diagonal of W: the weight gradient is then one plain matmul summed over all
+    cells, which the GPU splits up well; as a per-head batched matmul it ran on a few thread blocks and dominated
+    the backward pass (8 to 11x slower). Same values as the einsum; weight gradients differ by rounding.
+    '''
+    return (x.reshape(x.shape[0], -1) @ torch.block_diag(*W)).view(x.shape[0], W.shape[0], W.shape[2])
+
 class TapLift(nn.Module):
     def __init__(self, N_tap=6, N_lift=32, F=16, layer_norm=True):
         super().__init__()
@@ -63,14 +72,14 @@ class FoldedLayer(nn.Module):
         q = self.W_Q(self.norm_Eq(Eq)).view(Q, self.H, self.d_h)      # [Q, H, d_h]
 
         # fold the key into psi-space, then score
-        qt = torch.einsum('qhd,hdf->qhf', q, self.W_K)                  # [Q, H, F]
+        qt = per_head(q, self.W_K)                                      # [Q, H, F]
         scores = (torch.einsum('qhf,qkf->qhk', qt, psi)
-                  + torch.einsum('qhd,hkd->qhk', q, self.P)) / self.d_h ** 0.5
+                  + per_head(q, self.P.transpose(1, 2))) / self.d_h ** 0.5
         alpha = scores.softmax(dim=-1)                                  # [Q, H, 17]
 
         # mix in psi-space, lift up once
         m = alpha @ psi                                                 # [Q, H, F]
-        v = torch.einsum('qhf,hdf->qhd', m, self.W_V) + self.b_V        # [Q, H, d_h]
+        v = per_head(m, self.W_V.transpose(1, 2)) + self.b_V            # [Q, H, d_h]
 
         Eq = Eq + self.W_O(v.reshape(Q, -1))
         Eq = Eq + self.mlp(self.norm_mlp(Eq))

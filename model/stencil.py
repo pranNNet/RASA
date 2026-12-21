@@ -100,11 +100,20 @@ RING_SPACING = (2, 4, 8)
 RING_OFFSETS = torch.tensor(OFFSETS[:9].tolist() + [(D * a, D * b) for D in RING_SPACING for a, b in RING8])   # LS-RASA default (ring_offsets())
 
 
-def gather_rings(X, M, B=None, pad=1, rings='averaged', gamma=1.4, spacing=RING_SPACING, own=9):
+_RING8_ON = {}
+def _ring8(device):
+    '''RING8 as a [8, 2] tensor on device, copied there once (a host -> GPU copy each call would stall the CPU)'''
+    if device not in _RING8_ON:
+        _RING8_ON[device] = torch.tensor(RING8, device=device)
+    return _RING8_ON[device]
+
+
+def gather_rings(X, M, B=None, pad=1, rings='averaged', gamma=1.4, spacing=RING_SPACING, own=9, sources=None):
     '''
     X [Bt, C, n, n] one level (model variables), M [Bt, n, n] bool,
     B block size (tiles as gather_tiles) or None (per cell, as gather_stencil)
     spacing: ring distances in units of the level's spacing (powers of 2), own: own-level taps kept (9 or 17)
+    sources: ring_sources(X, rings, gamma, spacing), if already built (LS-RASA builds them as a CUDA graph)
     ->
     taps [Q, own + 8 * len(spacing), C], (b, i, j) each [Q], keep [Q] bool (None if B is None)
 
@@ -116,22 +125,34 @@ def gather_rings(X, M, B=None, pad=1, rings='averaged', gamma=1.4, spacing=RING_
     - domain edges: replicate. Bilinear with align_corners=False holds the edge value past the last
       coarse centre, which is the same as replicate padding the coarse array.
     '''
-    from model.consistency import build_levels   # here, so stencil.py has no import at load time
-
     if B:
         taps, (b, i, j), keep = gather_tiles(X, M, B, pad)
     else:
         (taps, (b, i, j)), keep = gather_stencil(X, M), None
 
+    if sources is None:
+        sources = ring_sources(X, rings, gamma, spacing)
+    out = [taps[:, :own]]
+    ring = _ring8(X.device)                                             # [8, 2]
+    for D, Up in zip(spacing, sources):
+        # all 8 ring taps in one indexed lookup
+        out.append(Up[b[:, None], i[:, None] + D + D * ring[:, 0], j[:, None] + D + D * ring[:, 1]])   # [Q, 8, C]
+    return torch.cat(out, dim=1), (b, i, j), keep
+
+
+def ring_sources(X, rings='averaged', gamma=1.4, spacing=RING_SPACING):
+    '''
+    X [Bt, C, n, n] one level -> per spacing D, the ring source at every cell centre of the level, replicate-padded
+    by D, channels last [Bt, n + 2D, n + 2D, C] (gather_rings reads the ring taps from these). Fixed shapes, no sync.
+    '''
+    from model.consistency import build_levels   # here, so stencil.py has no import at load time
     # context array r = the level averaged by 2^r
     ctx = build_levels(X, max(spacing).bit_length(), gamma) if rings == 'averaged' and spacing else None
-    out = [taps[:, :own]]
+    out = []
     for D in spacing:
-        # value of the ring source at every cell centre of this level, [Bt, C, n, n]
         U = X if ctx is None else F.interpolate(ctx[D.bit_length() - 1], scale_factor=D, mode='bilinear', align_corners=False)
-        Up = F.pad(U, (D, D, D, D), mode='replicate')
-        out.append(torch.stack([Up[b, :, i + D + D * a, j + D + D * c] for a, c in RING8], dim=1))   # [Q, 8, C]
-    return torch.cat(out, dim=1), (b, i, j), keep
+        out.append(F.pad(U, (D, D, D, D), mode='replicate').permute(0, 2, 3, 1))
+    return out
 
 
 def ring_offsets(spacing=RING_SPACING, own=9):

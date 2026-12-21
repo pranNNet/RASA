@@ -83,6 +83,7 @@ import torch
 import torch.nn as nn
  
 from model.stencil import OFFSETS
+from model.bt_rasa.folded_router import per_head
  
  
 
@@ -118,7 +119,7 @@ class StencilHeads(nn.Module):
 
         # stencil weights
         q = self.W_Q(h).view(Q, H, self.d_k)        # [Q, H, d_k]
-        kq = torch.einsum('qhd,hdf->qhf', q, self.W_K)      # [Q, H, N_tap]
+        kq = per_head(q, self.W_K)                          # [Q, H, N_tap] (block-diagonal matmul, see per_head)
         scores = torch.einsum('qhf,qkf->qhk', kq, feat) / self.d_k ** 0.5
         alpha = scores.softmax(dim=-1)      # [Q, H, K]
 
