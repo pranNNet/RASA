@@ -95,7 +95,7 @@ class BTRASA(RPA):
         ->
         x_new [Q, 4], W list: router maps [Q, 4, K] per layer, then stencil-head maps [Q, H, K]
         '''
-        phi = payload(taps, self.Heads.offsets)     # [Q, K, 12]
+        phi, taps = self.tap_payload(taps)          # [Q, K, 12], state taps
         Eq, _, feat = self.Encoder(taps, phi, l, dt)    # [Q, d], -, [Q, K, 6]
         psi = self.Lift(feat)                       # [Q, K, F]
         keys = psi if self.keys == 'psi' else feat
@@ -110,6 +110,12 @@ class BTRASA(RPA):
             delta = self.Heads(h, keys, vals, taps[:, CENTER])
 
         return taps[:, CENTER] + delta, W
+
+    def tap_payload(self, taps):
+        '''
+        taps [Q, K, 4] -> payload phi [Q, K, 12], the state taps (all K here; FR-RASA appends non-state taps)
+        '''
+        return payload(taps, self.Heads.offsets), taps
 
     def gather(self, X, M):
         '''

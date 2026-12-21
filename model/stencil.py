@@ -46,14 +46,14 @@ def gather_stencil(X, M, bc='outflow'):
 
 
 
-def gather_tiles(X, M, B, pad=1, g=2, bc='outflow'):
+def gather_tiles(X, M, B, pad=1, g=2, bc='outflow', offsets=OFFSETS):
     '''
     BT-RASA: gather every active B x B block of a level as one tile with g ghost cells.
     X [Bt, C, n, n] level values, M [Bt, n, n] bool mask, B block size,
     pad: block count rounded up to a multiple of pad (fixed shapes), g ghost cells (2 for 17 taps),
-    bc boundary condition (ghost_pad)
+    bc boundary condition (ghost_pad), offsets [K, 2] tap offsets (default the 17 taps; |offset| <= g)
     ->
-    taps [nb * B * B, 17, C], (b, i, j) each [nb * B * B], keep [nb * B * B] bool
+    taps [nb * B * B, K, C], (b, i, j) each [nb * B * B], keep [nb * B * B] bool
 
     - active block = any cell of M in it. Every cell of an active block is computed.
     - keep: cell is in M and its block is not padding (only these are written back / in the loss)
@@ -75,10 +75,10 @@ def gather_tiles(X, M, B, pad=1, g=2, bc='outflow'):
     Xp = ghost_pad(X, g, bc)
     tiles = Xp.unfold(2, T, B).unfold(3, T, B)[s, :, bi, bj]   # [nb, C, T, T]
 
-    # 17 shifted B x B views of each tile
+    # K shifted B x B views of each tile
     taps = torch.stack([tiles[:, :, g + di: g + di + B, g + dj: g + dj + B]
-                        for di, dj in OFFSETS.tolist()], dim=1)    # [nb, 17, C, B, B]
-    taps = taps.permute(0, 3, 4, 1, 2).reshape(-1, 17, C)         # [nb*B*B, 17, C]
+                        for di, dj in offsets.tolist()], dim=1)    # [nb, K, C, B, B]
+    taps = taps.permute(0, 3, 4, 1, 2).reshape(-1, len(offsets), C)   # [nb*B*B, K, C]
 
     # cell coordinates
     r = torch.arange(B, device=X.device)

@@ -234,4 +234,4 @@ archive
 tests
 *Zone.Identifier
 *.prof
-.claude/settings.local.json
+.claude

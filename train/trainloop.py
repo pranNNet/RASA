@@ -21,6 +21,7 @@ from model.rfa.rfa import RFA
 from model.bt_rasa.bt_rasa import BTRASA, BTRASABase
 from model.bt_rasa_c.bt_rasa_c import BTRASAC
 from model.ls_rasa.ls_rasa import LSRASA
+from model.fr_rasa.fr_rasa import FRRASA
 from train.dataset import RASADataset
 from train.loss import per_level_loss
 
@@ -28,7 +29,7 @@ STAGES = ['stage1', 'stage2', 'stage3'] #should be an input parameter to the tra
 MODELS = {'RASA': RASA, 'RPA': RPA, 
           'RPAC': RPAC, 'RFA': RFA, 
           'BT-RASA': BTRASA, 'BT-RASA-base': BTRASABase, 'BT-RASA-C': BTRASAC,
-          'LS-RASA': LSRASA}   # model_cfg['type'] -> class
+          'LS-RASA': LSRASA, 'FR-RASA': FRRASA}   # model_cfg['type'] -> class
 
 # Helper
 def sample_k(k_max, how='uniform', generator=None):
@@ -53,8 +54,9 @@ def span(model, k):
     return k * (2 ** (model.cfg['refine']['n_levels'] - 1) if sub else 1)
 
 def step_kw(model, k):
-    '''model call arguments for step k: only the LS models take k'''
-    return {'k': k} if 'step' in model.cfg else {}
+    '''model call arguments for step k: only models whose forward takes k (LS-RASA, FR-RASA)'''
+    import inspect
+    return {'k': k} if 'k' in inspect.signature(model.forward).parameters else {}
 
 def full_fp32(seed):
     '''
