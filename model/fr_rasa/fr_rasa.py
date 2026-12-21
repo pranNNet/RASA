@@ -130,17 +130,34 @@ class FRRASA(BTRASA):
         return Xl, (x, (b, i, j)), [w[k] for w in W]
 
     # ---------------------------------------- one pass ----------------------------------------
-    def end_masks(self, Xs, Ms, X1_new):
-        '''masks start_and_l1_end: L0 = start L0 mask | indicator on L1's new state (blocks); L1 = the rest'''
+    def end_masks(self, X0, M0, X1_new):
+        '''masks start_and_l1_end: L0 = start L0 mask M0 | indicator on L1's new state (blocks); L1 = the rest'''
         r = self.cfg['refine']
-        E = refinement_masks([Xs[0], X1_new], r['tol'], r['dilation'], B=r.get('block_size'), bc=self.bc)
-        M0 = Ms[0] | E[0]
+        E = refinement_masks([X0, X1_new], r['tol'], r['dilation'], B=r.get('block_size'), bc=self.bc)
+        M0 = M0 | E[0]
         return [M0, ~down(M0)]
 
     def operator_change(self, X1, dt):
-        '''X1 [B, 4, n, n] L1 model variables -> predicted change over dt [B, 4, n, n]'''
+        '''
+        X1 [B, 4, n, n] L1 model variables -> predicted change over dt [B, 4, n, n], and it brought up to L0
+        (level consistency's upsample) [B, 4, 2n, 2n]
+        '''
         step = X1.new_full((X1.shape[0], 1) + X1.shape[2:], dt / self.dx)     # k dt0 / dx
-        return self.Operator(torch.cat([X1, step], 1))
+        P = self.operator_net()(torch.cat([X1, step], 1))
+        return P, upsample(P, self.bc)
+
+    def operator_net(self):
+        '''
+        the far-field operator, or with execution.compile its torch.compile (as network(): on the GPU, in inference
+        and training; built on first use; outputs differ from eager by rounding)
+        '''
+        if not (self.cfg.get('execution', {}).get('compile', False) and next(self.parameters()).is_cuda):
+            return self.Operator
+        if not hasattr(self, '_compiled_operator'):
+            import os
+            os.environ.setdefault('TRITON_DEFAULT_FP_FUSION', '1')   # pin Triton 3.9's default (multiply-add fusion on)
+            self._compiled_operator = torch.compile(self.Operator.forward)   # a function, so not a registered module
+        return self._compiled_operator
 
     def one_pass(self, X0_raw, dt, Ms=None, return_attn=False):
         '''
@@ -148,9 +165,10 @@ class FRRASA(BTRASA):
         -> X_new (levels after the pass, before level consistency), Ms (masks used), levels, attn
         '''
         L = self.cfg['refine']['n_levels']
-        graphs = self.graphs_on(X0_raw)
+        graphs = self.graphs_on(X0_raw)     # execution.cuda_graphs: levels, masks, operator, end masks as graphs
         if Ms is not None:
-            Xs = build_levels(self.to_model_vars(X0_raw), L, self.gamma)
+            levels_of = lambda x: build_levels(self.to_model_vars(x), L, self.gamma)
+            Xs = self.graphed(('levels', tuple(X0_raw.shape)), levels_of, X0_raw) if graphs else levels_of(X0_raw)
         elif graphs:
             Xs, Ms = self.graphed(('levels_masks', tuple(X0_raw.shape)), self.levels_and_masks, X0_raw)
         else:
@@ -160,9 +178,10 @@ class FRRASA(BTRASA):
         # what the state taps read (Xr), and the extra taps' field per level (C, r)
         Xr, ext = list(Xs), [(None, 2)] * L
         if self.operator_on:
-            P = self.operator_change(Xs[1], dt)                                     # [B, 4, N/2, N/2]
-            at = lambda l: (upsample(P, self.bc) if l == 0
-                            else P if l == 1 else F.avg_pool2d(P, 2 ** (l - 1)))
+            op = lambda x: self.operator_change(x, dt)
+            key = ('operator', tuple(Xs[1].shape), dt, self.operator_net() is not self.Operator)
+            P, P0 = self.graphed(key, op, Xs[1]) if graphs else op(Xs[1])
+            at = lambda l: P0 if l == 0 else P if l == 1 else F.avg_pool2d(P, 2 ** (l - 1))
             if self.read_as == 'taps':
                 ext = [(P, 2) if l == 0 else (at(l), 1) for l in range(L)]
             else:
@@ -176,7 +195,9 @@ class FRRASA(BTRASA):
         X_new, levels, attn = [None] * L, [None] * L, [None] * L
         for l in (reversed(range(L)) if coarse_first else range(L)):
             if l == 0 and self.mask_rule == 'start_and_l1_end':
-                Ms = self.end_masks(Xs, Ms, X_new[1])
+                inp = (Xs[0], Ms[0], X_new[1])
+                Ms = (self.graphed(('end_masks', tuple(Xs[0].shape)), self.end_masks, *inp) if graphs
+                      else self.end_masks(*inp))
             if self.cascade and l < L - 1:
                 ext[l] = (X_new[l + 1] - Xr[l + 1], 2)
             M = region[l] if (coarse_first and l > 0) else Ms[l]
@@ -194,7 +215,11 @@ class FRRASA(BTRASA):
     def stage_pass(self, X_raw, dt, Ms=None, return_attn=False):
         '''one_pass, then level consistency -> new L0 model variables [B, 4, N, N], masks, attn'''
         X_new, Ms, _, W = self.one_pass(X_raw, dt, Ms, return_attn)
-        return level_consistency(X_new, Ms, self.gamma, bc=self.bc)[0], Ms, W
+        n = len(X_new)
+        l0 = lambda *a: level_consistency(list(a[:n]), list(a[n:]), self.gamma, bc=self.bc)[0]
+        if self.graphs_on(X_raw):
+            return self.graphed(('l0', tuple(X_raw.shape)), l0, *X_new, *Ms), Ms, W
+        return l0(*X_new, *Ms), Ms, W
 
     def multi_stage_call(self, X0_raw, h, return_attn=False):
         '''
