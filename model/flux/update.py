@@ -12,9 +12,18 @@ Face arrays on a level with n x n cells:
 import torch
 import torch.nn.functional as F
 
-from model.consistency import build_levels, level_consistency, pool_mask, to_conservative
-from model.refinement import refinement_masks
-from model.flux.positivity import floor_to_model, parametrized_limit
+from model.consistency import level_consistency, pool_mask, to_conservative
+from model.flux.positivity import floor_to_model, ghost_strip, parametrized_limit, too_low
+
+
+def padded_count(n, cfg):
+    '''
+    n cells or faces -> n rounded up so that few different sizes occur (each size is one CUDA graph): to a multiple of
+    block_pad * block_size^2 (as many cells as the block padding), and of 1/4 of the largest power of two <= n
+    (at most 25% extra once that is the larger one)
+    '''
+    step = max(cfg.get('execution', {}).get('block_pad', 1) * cfg['refine']['block_size']**2, 2**n.bit_length() // 8)
+    return -(-n // step) * step
 
 
 def with_edges(Fx_int, Fy_int, edges):
@@ -55,7 +64,7 @@ def update_cells(X, Fx, Fy, M, k, gamma, rho_min, p_min):
     '''
     X [B, 4, n, n] model variables, faces Fx, Fy, M [B, n, n] bool, k = a_inf dt / s
     ->
-    x_new [Q, 4] model variables of the M cells, (b, i, j), number of floored cells
+    x_new [Q, 4] model variables of the M cells, (b, i, j), number of floored cells (0-d tensor)
     Q_new = Q - k (F_E - F_W + F_N - F_S), only at the M cells.
     '''
     b, i, j = M.nonzero(as_tuple=True)
@@ -63,6 +72,18 @@ def update_cells(X, Fx, Fy, M, k, gamma, rho_min, p_min):
     U = to_conservative(X, gamma)[b, :, i, j] - k * div[b, :, i, j]     # [Q, 4]
     x_new, n = floor_to_model(U, gamma, rho_min, p_min)
     return x_new, (b, i, j), n
+
+
+def update_grid(X, Fx, Fy, M, k, gamma, rho_min, p_min):
+    '''
+    update_cells on every cell of the level, kept only at the M cells: same numbers, but a fixed shape (CUDA graphs)
+    -> new level [B, 4, n, n] model variables, X outside M
+    '''
+    div = (Fx[:, :, 1:] - Fx[:, :, :-1]) + (Fy[..., 1:] - Fy[..., :-1])  # [B, 4, n, n]
+    U = to_conservative(X, gamma) - k * div
+    B, _, n, m = X.shape
+    x_new, _ = floor_to_model(U.permute(0, 2, 3, 1).reshape(-1, 4), gamma, rho_min, p_min)
+    return torch.where(M[:, None], x_new.view(B, n, m, 4).permute(0, 3, 1, 2), X)
 
 
 def edge_change(Fx, Fy, M, k):
@@ -84,44 +105,97 @@ def conservative_forward(model, X0_raw, level_faces, return_levels=False, return
     the domain edges this step (for the conservation check in evaluation).
     level_faces(X, M, cov, l, return_attn) -> interior Fx_int, Fy_int, attention list, edge faces (as with_edges)
       (cov [B, n, n] = cells of level l covered by finer levels)
+    execution.cuda_graphs: levels + masks, refluxing, the limiter's fixed-shape parts and the end of the call are replayed as
+      CUDA graphs (RASA.graphed). When only dX0 is asked for, the end is update + level consistency, with the limiter also the
+      refluxing and its first check (one graph; the limiter itself runs only if that check finds a too-low cell). Otherwise the
+      update runs eagerly (its outputs are per cell) and only the level consistency is replayed.
     '''
     cfg, gamma = model.cfg, model.gamma
     dom, fcfg = cfg['physics']['domain'], cfg['flux']
     dx = dom['Lx'] / dom['Nx']
 
-    X0 = model.to_model_vars(X0_raw)
-    Xs = build_levels(X0, cfg['refine']['n_levels'], gamma)
-    Ms = refinement_masks(levels=Xs, tol=cfg['refine']['tol'], w=cfg['refine']['dilation'],
-                          B=cfg['refine'].get('block_size'))     # BT-RASA-C: block masks; RPA-C, RFA: None
+    graphs, shape = model.graphs_on(X0_raw), tuple(X0_raw.shape)
+    limited = fcfg.get('limiter') == 'parametrized'
+    with_out = return_levels or return_attn
+    merged = graphs and limited and not with_out        # everything after the faces as one graph
+
+    def start(X0_raw):
+        '''-> levels, masks, covs[l] = level-l cells under any finer level, scaled conserved levels (for the limiter)'''
+        Xs, Ms = model.levels_and_masks(X0_raw)                  # BT-RASA-C: block masks; RPA-C, RFA: per cell
+        covs = [torch.zeros_like(Ms[0])]
+        for M in Ms[:-1]:
+            covs.append(pool_mask(M | covs[-1]))
+        return Xs, Ms, covs, [to_conservative(X, gamma) for X in Xs] if limited and not merged else []
+
+    Xs, Ms, covs, Us = model.graphed(('levels_masks', shape, limited and not merged), start, X0_raw) if graphs else start(X0_raw)
+    L = len(Xs)
+    ks = [model.a_inf * dom['dt'] / (2**l * dx) for l in range(L)]
 
     assert fcfg.get('limiter') in (None, 'parametrized'), f"unknown flux.limiter {fcfg.get('limiter')}"
 
     # 1. faces of every level (they depend only on the start-of-step states), coarse faces refluxed from raw fine faces
-    faces, covs, attn = [], [], []
-    cov = torch.zeros_like(Ms[0])
-    for l, (X, M) in enumerate(zip(Xs, Ms)):
-        if l > 0:
-            cov = pool_mask(Ms[l - 1] | cov)       # level-l cells under any finer level
+    raw, attn = [], []
+    for l, (X, M, cov) in enumerate(zip(Xs, Ms, covs)):
         Fx_int, Fy_int, W, edges = level_faces(X, M, cov, l, return_attn)
-        Fx, Fy = with_edges(Fx_int, Fy_int, edges)
-        if l > 0:
-            Fx, Fy = reflux(Fx, Fy, *faces[l - 1], cov)
-        faces.append((Fx, Fy))
-        covs.append(cov)
+        raw += [Fx_int, Fy_int, *edges]
         attn.append(W)
-    ks = [model.a_inf * dom['dt'] / (2**l * dx) for l in range(len(Xs))]
+
+    floors = fcfg['rho_min'], fcfg['p_min']
+
+    def change(*a):
+        '''new levels, masks, raw input -> change of the finest grid'''
+        Y0 = level_consistency(list(a[:L]), list(a[L:2 * L]), gamma, fill=fcfg.get('fill', 'bilinear'), bc=model.bc)[0]
+        return model.from_model_vars(Y0) - a[-1]
+
+    def update_and_change(*a):
+        '''levels, masks, Fx, Fy per level, raw input -> change of the finest grid'''
+        new = [update_grid(X, Fx, Fy, M, k, gamma, *floors)
+               for X, M, Fx, Fy, k in zip(a[:L], a[L:2 * L], a[2 * L:3 * L], a[3 * L:4 * L], ks)]
+        return change(*new, *a[L:2 * L], a[-1])
+
+    def join(*a):
+        '''raw (6 arrays per level), then covs -> [(Fx, Fy)] per level with edges, refluxed finest first'''
+        faces = []
+        for l in range(L):
+            Fx_int, Fy_int, *edges = a[6 * l:6 * l + 6]
+            Fx, Fy = with_edges(Fx_int, Fy_int, edges)
+            faces.append(reflux(Fx, Fy, *faces[l - 1], a[6 * L + l]) if l > 0 else (Fx, Fy))
+        return faces
+
+    def finish(*a):
+        '''levels, masks, covs, raw, raw input -> change of the finest grid without the limiter, does a cell need it, faces'''
+        Xs, Ms, covs, raw = a[:L], a[L:2 * L], a[2 * L:3 * L], a[3 * L:-1]
+        faces = join(*raw, *covs)
+        Fxs, Fys = zip(*faces)
+        U, M, _, fx, fy = ghost_strip([to_conservative(X, gamma) for X in Xs], Ms, covs, Fxs, Fys, model.bc)
+        low = [too_low(*u, k, gamma, fcfg['theta_eps']).any() for *u, k in zip(U, fx, fy, M, ks)]
+        return update_and_change(*Xs, *Ms, *Fxs, *Fys, a[-1]), torch.stack(low).any(), faces
+
+    if merged:
+        dX0, low, faces = model.graphed(('finish', shape, tuple(ks), floors, fcfg['theta_eps']), finish, *Xs, *Ms, *covs, *raw, X0_raw)
+        if not low:                                     # the one GPU -> CPU sync here
+            return dX0
+        Us = [to_conservative(X, gamma) for X in Xs]
+    else:
+        faces = model.graphed(('reflux', shape), join, *raw, *covs) if graphs else join(*raw, *covs)
 
     # 2. limiter over all levels at once (a refluxed pair of fine faces and its coarse face share one theta)
-    if fcfg.get('limiter') == 'parametrized':
-        faces, theta = parametrized_limit([to_conservative(X, gamma) for X in Xs], faces, Ms, covs, ks, gamma,
-                                          fcfg['theta_eps'])
+    if limited:
+        faces, theta = parametrized_limit(Us, faces, Ms, covs, ks, gamma,
+                                          fcfg['theta_eps'], bc=model.bc,
+                                          **({'graphed': model.graphed, 'pad': lambda n: padded_count(n, cfg)} if graphs else {}))
 
-    # 3. update
+    # 3. update, 4. level consistency
+    if graphs and not with_out:
+        Fxs, Fys = zip(*faces)
+        return model.graphed(('update', shape, tuple(ks), floors), update_and_change, *Xs, *Ms, *Fxs, *Fys, X0_raw)
+
     X_new, levels, floor = [], [], []
-    edge = X0.new_zeros(X0.shape[0], 4)
+    edge = X0_raw.new_zeros(X0_raw.shape[0], 4)
     for l, (X, M, (Fx, Fy), k) in enumerate(zip(Xs, Ms, faces, ks)):
-        x_new, (b, i, j), n = update_cells(X, Fx, Fy, M, k, gamma, fcfg['rho_min'], fcfg['p_min'])
-        edge = edge + 4**l * edge_change(Fx, Fy, M, k) / dom['Nx']**2   # a level-l cell = 4^l L0 cells
+        x_new, (b, i, j), n = update_cells(X, Fx, Fy, M, k, gamma, *floors)
+        if with_out:
+            edge = edge + 4**l * edge_change(Fx, Fy, M, k) / dom['Nx']**2   # a level-l cell = 4^l L0 cells
         Xl = X.clone()
         Xl[b, :, i, j] = x_new
 
@@ -129,13 +203,14 @@ def conservative_forward(model, X0_raw, level_faces, return_levels=False, return
         levels.append((x_new, (b, i, j)))
         floor.append(n)
 
-    Y0 = level_consistency(X_new, Ms, gamma, fill=fcfg.get('fill', 'bilinear'))[0]
-    dX0 = model.from_model_vars(Y0) - X0_raw
-    if not (return_levels or return_attn):
+    inputs = (*X_new, *Ms, X0_raw)
+    dX0 = model.graphed(('change', shape), change, *inputs) if graphs else change(*inputs)
+    if not with_out:
         return dX0
-    out = {'levels': levels, 'masks': Ms, 'floor': floor, 'edge': edge}
-    if fcfg.get('limiter') == 'parametrized':
-        out['theta'] = theta
+    counts = torch.stack(floor + (theta if limited else [])).tolist()     # one GPU -> CPU sync for all counts
+    out = {'levels': levels, 'masks': Ms, 'floor': counts[:L], 'edge': edge}
+    if limited:
+        out['theta'] = counts[L:]
     if return_attn:
         out['attn'] = attn
     return dX0, out

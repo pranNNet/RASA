@@ -21,23 +21,38 @@ output h. A face between cells L and R (R on the + side) gets
   Cap: beta = k (largest eigenvalue of D H) <= flux.beta_max per axis (H = dV/dQ, k = a_inf dt / (2^l dx)),
        bounded with the trace t = sum_j (S l_j)^T H (S l_j), the larger of the two cells' t:
        L <- L sqrt(min(1, beta_max / (k t))).
-  Domain edges (outflow, replicate padding): the edge cell's own central flux 2 anti, no dissipation.
+  Domain edges: the ghost cell outside computes its own central send from its own stencil (shifted by one cell, so
+  not the edge cell's send), and the face is built like any other. Outflow: both cells have the same state, so V_R = V_L
+  and the dissipation is 0.
 Ring: the faces of M need the sends and h of the cells just outside M (rpac.ring). Those cells are added to the
-mask before the block rounding (gather_tiles on M | ring), so whole tiles are kept.
+mask before the block rounding (gather_tiles on M | ring). Taps are gathered in whole tiles, but the network runs only
+on the cells of M | ring: the rest of the tiles is dropped first, because its output would not be used. Each level is first extended by one
+block of ghost cells per side, so the ring also holds the ghost cells next to M's edge cells.
+With execution.cuda_graphs the same faces are computed as one CUDA graph per level (graphed_faces).
 '''
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from model.bt_rasa.bt_rasa import BTRASA
 from model.rpa.payload import payload
 from model.rpa.stencil_heads import StencilHeads
 from model.rpac.rpac import AbsoluteSends, units, ring
 from model.flux.physics import entropy_variables, entropy_quadratic
-from model.flux.update import conservative_forward
-from model.stencil import OFFSETS, CENTER
+from model.flux.update import conservative_forward, padded_count
+from model.stencil import OFFSETS, CENTER, ghost_pad
 
 TRIL = torch.tril_indices(4, 4)      # the 10 entries of a 4 x 4 lower-triangular matrix
-NORMAL = ([0, 1, 2, 3], [0, 2, 1, 3])  # variable order in the face-normal frame: x-faces as is, y-faces swap u, v
+
+
+def swap_uv(R):
+    '''R [F, 4, ...] -> variables 1 and 2 (u, v or the two momenta) swapped: a y-face to or from the face-normal frame'''
+    return torch.stack([R[:, 0], R[:, 2], R[:, 1], R[:, 3]], dim=1)     # no index list: that would copy to the GPU and sync
+
+
+def split_edges(Fx, Fy):
+    '''all faces of a level Fx [B, 4, n+1, n], Fy [B, 4, n, n+1] -> interior faces and domain edges, as with_edges takes them'''
+    return Fx[:, :, 1:-1], Fy[..., 1:-1], (Fx[:, :, :1], Fx[:, :, -1:], Fy[..., :1], Fy[..., -1:])
 
 
 class EntropyDissipation(nn.Module):
@@ -49,6 +64,7 @@ class EntropyDissipation(nn.Module):
     def __init__(self, d_model, N_hidden, beta_max, gamma, eps):
         super().__init__()
         self.beta_max, self.gamma = beta_max, gamma
+        self.register_buffer('tril', TRIL.clone(), persistent=False)     # on the GPU with the model, not in checkpoints
         self.net = nn.Sequential(nn.Linear(2 * d_model + 4, N_hidden), nn.GELU(), nn.Linear(N_hidden, 10))
         with torch.no_grad():
             self.net[-1].weight.zero_()
@@ -58,7 +74,7 @@ class EntropyDissipation(nn.Module):
         '''hL, hR [F, d] router outputs, mL, mR [F, 2] (normal, tangential) Mach -> L [F, 4, 4] lower-triangular'''
         out = self.net(torch.cat([hL + hR, (hL - hR).abs(), mL + mR, (mL - mR).abs()], dim=-1))
         L = out.new_zeros(out.shape[0], 4, 4)
-        L[:, TRIL[0].to(out.device), TRIL[1].to(out.device)] = out
+        L[:, self.tril[0], self.tril[1]] = out
         return L
 
     def factor(self, RL, RR, hL, hR, axis, k):
@@ -68,8 +84,8 @@ class EntropyDissipation(nn.Module):
         ->
         G [F, 4, 4] = S L after the cap, in the x-y frame, so D = G G^T
         '''
-        p = NORMAL[axis]
-        RL, RR = RL[:, p], RR[:, p]                                   # face-normal frame: component 1 = normal
+        if axis == 1:
+            RL, RR = swap_uv(RL), swap_uv(RR)                         # face-normal frame: component 1 = normal
         cL, cR = torch.exp(0.5 * (RL[:, 3] - RL[:, 0])), torch.exp(0.5 * (RR[:, 3] - RR[:, 0]))
         rho, c = 0.5 * (RL[:, 0].exp() + RR[:, 0].exp()), 0.5 * (cL + cR)
         one = torch.ones_like(c)
@@ -81,7 +97,7 @@ class EntropyDissipation(nn.Module):
         t = torch.maximum(entropy_quadratic(RL[:, None], cols, self.gamma).sum(-1),
                           entropy_quadratic(RR[:, None], cols, self.gamma).sum(-1))  # [F]
         G = SL * (self.beta_max / (k * t + 1e-30)).clamp(max=1).sqrt()[:, None, None]
-        return G[:, p]                                                # rows back to the x-y frame
+        return swap_uv(G) if axis == 1 else G                         # rows back to the x-y frame
 
     def forward(self, RL, RR, hL, hR, axis, k):
         '''same inputs as factor -> dissipation flux -D (V_R - V_L) [F, 4] (scaled conserved units)'''
@@ -140,46 +156,139 @@ class BTRASAC(BTRASA):
         anti = scale[:, None] * (self.Absolute(mach) + corr).view(-1, 2, 4)
         return torch.cat([anti.flatten(1), h], dim=1), W
 
+    def dissipation_net(self):
+        '''
+        the face dissipation, or with execution.compile its torch.compile (as network(): on the GPU, in inference and
+        training; built on first use; outputs differ from eager by rounding). Compiled, or with execution.cuda_graphs,
+        hooks on Dissipation are skipped.
+        '''
+        if not (self.cfg.get('execution', {}).get('compile', False) and next(self.parameters()).is_cuda):
+            return self.Dissipation
+        if not hasattr(self, '_compiled_dissipation'):
+            import os
+            os.environ.setdefault('TRITON_DEFAULT_FP_FUSION', '1')   # pin Triton 3.9's default (multiply-add fusion on)
+            self._compiled_dissipation = torch.compile(self.Dissipation.forward, dynamic=True)   # a new face count every call
+        return self._compiled_dissipation
+
+    def face_dissipation(self, RL, RR, hL, hR, is_y, k):
+        '''
+        RL, RR [F, 4] model variables, hL, hR [F, d] router outputs of the two cells, is_y [F] bool, k = a_inf dt / s
+        -> dissipation flux [F, 4], x- and y-faces in one pass (each turned to the face-normal frame and back)
+        '''
+        normal = lambda R: torch.where(is_y[:, None], swap_uv(R), R)
+        return normal(self.dissipation_net()(normal(RL), normal(RR), hL, hR, 0, k))
+
+    def face_lists(self, M, cov):
+        '''
+        M, cov [B, n, n] as level_faces -> what graphed_faces computes, as index lists (the only part with varying sizes):
+        cell [Q] flat index of M's cells and their ring in [B, w, w], the grid with P ghost cells per side (w = n + 2P)
+        tap [Q, K] flat index of their taps in the same grid with 2 more ghost cells per side
+        face [E] flat index in [2 axes, B, w, w] of the faces that get dissipation, left, right [E] rows of their cells in cell
+        Q and E are padded with repeats of the first entry, so few sizes occur.
+        '''
+        P = self.cfg['refine']['block_size']
+        M, cov = F.pad(M, (P, P, P, P)), F.pad(cov, (P, P, P, P))
+        w, size = M.shape[-1], M.numel()
+
+        cell = (M | ring(M, cov)).flatten().nonzero()[:, 0]
+        row = torch.zeros(size, dtype=torch.long, device=M.device)
+        row[cell] = torch.arange(len(cell), device=M.device)
+        face = self.dissipation_faces(M, cov).flatten().nonzero()[:, 0]
+        cell, face = (torch.cat([t, t[:1].expand(padded_count(len(t), self.cfg) - len(t))]) for t in (cell, face))
+
+        b, i, j = cell // w**2, cell // w % w, cell % w
+        di, dj = self.Heads.offsets.long().unbind(1)
+        tap = (b[:, None] * (w + 4) + i[:, None] + 2 + di) * (w + 4) + j[:, None] + 2 + dj
+        left = face % size
+        return cell, tap, face, row[left], row[left + torch.where(face >= size, 1, w)]      # y-face: next column, x-face: next row
+
+    def graphed_faces(self, X, l, lists):
+        '''
+        level_faces from face_lists as one CUDA graph: taps, network pass, dissipation, faces
+        -> all faces of the level, Fx [B, 4, n+1, n], Fy [B, 4, n, n+1]
+        '''
+        P, B_, w = self.cfg['refine']['block_size'], X.shape[0], X.shape[-1] + 2 * self.cfg['refine']['block_size']
+        k = self.a_inf * self.Encoder.dt / (2**l * self.Encoder.dx)
+
+        def faces(X, cell, tap, face, left, right):
+            taps = ghost_pad(ghost_pad(X, P, self.bc), 2, self.bc).permute(0, 2, 3, 1).reshape(-1, 4)[tap]   # [Q, K, 4]
+            y = self.network()(taps, l)[0]
+            x, h = taps[:, CENTER], y[:, 8:]
+            A, D = X.new_zeros(8, B_ * w * w), X.new_zeros(4, 2 * B_ * w * w)
+            A[:, cell] = y[:, :8].T
+            D[:, face] = self.face_dissipation(x[left], x[right], h[left], h[right], face >= B_ * w * w, k).T
+            A, D = A.view(2, 4, B_, w, w).transpose(1, 2), D.view(4, 2, B_, w, w).permute(1, 2, 0, 3, 4)     # [axis, B, var, w, w]
+            Fx = A[0, :, :, :-1] + A[0, :, :, 1:] + D[0, :, :, :-1]
+            Fy = A[1, ..., :-1] + A[1, ..., 1:] + D[1, ..., :-1]
+            return Fx[:, :, P - 1:w - P, P:w - P], Fy[:, :, P:w - P, P - 1:w - P]
+
+        key = ('level_faces', l, tuple(X.shape), len(lists[0]), len(lists[2]), k, self.Dissipation.beta_max,
+               self.dissipation_net() is not self.Dissipation)
+        return self.graphed(key, faces, X, *lists)
+
+    def dissipation_faces(self, M, cov):
+        '''-> [2 axes, B, n, n] bool: face between a cell and its + neighbour touches an M cell and no covered cell (those are refluxed)'''
+        touch = lambda m: torch.stack([F.pad(m[:, :-1] | m[:, 1:], (0, 0, 0, 1)), F.pad(m[:, :, :-1] | m[:, :, 1:], (0, 1))])
+        return touch(M) & ~touch(cov)
+
     def level_faces(self, X, M, cov, l, return_attn=False):
         '''
         X [B, 4, n, n] level, M mask, cov cells under finer levels
         -> interior faces Fx_int [B, 4, n-1, n], Fy_int [B, 4, n, n-1], attention maps of the M cells
            (row-major, as out['levels']), edge faces (as flux/update.with_edges)
         '''
+        if self.graphs_on(X) and not return_attn:
+            lists = self.face_lists(M, cov)
+            if 0 < len(lists[0]) <= (self.cfg['execution'].get('chunk_size') or len(lists[0])):     # one chunk: one graph
+                Fx_int, Fy_int, edges = split_edges(*self.graphed_faces(X, l, lists))
+                return Fx_int, Fy_int, [], edges
+
+        # one block of ghost cells per side (keeps the tiles aligned); all arrays below are on this larger grid
+        P = self.cfg['refine']['block_size']
+        X = ghost_pad(X, P, self.bc)
+        M, cov = F.pad(M, (P, P, P, P)), F.pad(cov, (P, P, P, P))       # ghost cells: False
+
         B_, _, n, _ = X.shape
         k = self.a_inf * self.Encoder.dt / (2**l * self.Encoder.dx)
-        taps, (b, i, j), keep = self.gather(X, M | ring(M, cov))    # whole tiles of M and its ring
+        taps, (b, i, j), keep = self.gather(X, M | ring(M, cov))    # whole tiles of M and its ring (ghosts too)
 
         A = X.new_zeros(B_, 2, 4, n, n)                 # central sends [B, axis, var, n, n]
         pos = torch.full((B_, n, n), -1, dtype=torch.long, device=X.device)   # row of each cell in h
         W, h = [], X.new_zeros(0, self.cfg['attn']['d_model'])
-        if keep.any():
-            y, W = self.chunked_update(taps, l, return_attn)
-            y, b, i, j = y[keep], b[keep], i[keep], j[keep]
+        on = keep.nonzero(as_tuple=True)[0]             # one GPU -> CPU sync, not one per boolean index
+        if len(on):
+            # needed cells only, padded with repeats of the first one (dropped again), so few sizes occur
+            nq = len(on)
+            pick = torch.cat([on, on[:1].expand(padded_count(nq, self.cfg) - nq)])
+            y, W = self.chunked_update(taps[pick], l, return_attn)
+            y, b, i, j = y[:nq], b[on], i[on], j[on]
             A[b, :, :, i, j] = y[:, :8].view(-1, 2, 4)
             h = y[:, 8:]
             pos[b, i, j] = torch.arange(len(b), device=X.device)
             if W:                                       # M cells only, row-major
                 sel = M[b, i, j]
                 order = ((b * n + i) * n + j)[sel].argsort()
-                W = [w[keep][sel][order] for w in W]
+                W = [w[:nq][sel][order] for w in W]
 
-        Fx_int = A[:, 0, :, :-1] + A[:, 0, :, 1:]       # [B, 4, n-1, n]
-        Fy_int = A[:, 1, :, :, :-1] + A[:, 1, :, :, 1:]
-        # dissipation on faces that touch an M cell and no covered cell (those are refluxed)
-        for axis, Fi in ((0, Fx_int), (1, Fy_int)):
-            lo = (slice(None), slice(None, -1)) if axis == 0 else (slice(None), slice(None), slice(None, -1))
-            hi = (slice(None), slice(1, None)) if axis == 0 else (slice(None), slice(None), slice(1, None))
-            face = (M[lo] | M[hi]) & ~(cov[lo] | cov[hi])
-            fb, fi, fj = face.nonzero(as_tuple=True)
-            if len(fb) == 0:
-                continue
-            ri, rj = (fi + 1, fj) if axis == 0 else (fi, fj + 1)
-            Fi[fb, :, fi, fj] = Fi[fb, :, fi, fj] + self.Dissipation(
-                X[fb, :, fi, fj], X[fb, :, ri, rj], h[pos[fb, fi, fj]], h[pos[fb, ri, rj]], axis, k)
+        # dissipation, x- and y-faces in one pass
+        face = self.dissipation_faces(M, cov)
+        D = X.new_zeros(2, B_, 4, n, n)
+        axis, fb, fi, fj = face.nonzero(as_tuple=True)
+        nf = len(fb)
+        if nf:
+            # pad with repeats of the first face (dropped again), also without graphs, so both give the same numbers
+            n_pad = padded_count(nf, self.cfg) - nf
+            axis, fb, fi, fj = (torch.cat([t, t[:1].expand(n_pad)]) for t in (axis, fb, fi, fj))
+            is_y = axis == 1
+            ri, rj = fi + ~is_y, fj + is_y                                    # the cell on the + side
+            flux = self.face_dissipation(X[fb, :, fi, fj], X[fb, :, ri, rj], h[pos[fb, fi, fj]], h[pos[fb, ri, rj]], is_y, k)
+            D[axis[:nf], fb[:nf], :, fi[:nf], fj[:nf]] = flux[:nf]
 
-        # domain edges (outflow, replicate ghost): the edge cell's own central flux, no dissipation (dV = 0)
-        edges = (2 * A[:, 0, :, :1], 2 * A[:, 0, :, -1:], 2 * A[:, 1, :, :, :1], 2 * A[:, 1, :, :, -1:])
+        Fx_int = A[:, 0, :, :-1] + A[:, 0, :, 1:] + D[0, :, :, :-1]           # [B, 4, n-1, n]
+        Fy_int = A[:, 1, :, :, :-1] + A[:, 1, :, :, 1:] + D[1, :, :, :, :-1]
+
+        # cut the ghost cells off again: the first and last face left are the domain edges
+        Fx_int, Fy_int, edges = split_edges(Fx_int[:, :, P - 1:n - P, P:n - P], Fy_int[:, :, P:n - P, P - 1:n - P])
         return Fx_int, Fy_int, W, edges
 
     def forward(self, X0, return_levels=False, return_attn=False):

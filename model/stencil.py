@@ -46,12 +46,28 @@ def gather_stencil(X, M, bc='outflow'):
 
 
 
-def gather_tiles(X, M, B, pad=1, g=2, bc='outflow', offsets=OFFSETS):
+def active_blocks(M, B, pad=1):
+    '''
+    gather_tiles' block list. M [Bt, n, n] bool mask, B block size, pad as gather_tiles
+    -> s, bi, bj [nb padded] sample and block row / column of each active block (padding repeats block 0),
+       real [nb padded] bool (not padding). One GPU -> CPU sync (nonzero); the rest of gather_tiles has none.
+    '''
+    act = F.max_pool2d(M.float()[:, None], B)[:, 0].bool()     # [Bt, n/B, n/B]
+    s, bi, bj = act.nonzero(as_tuple=True)                     # [nb] each
+    nb = len(s)
+    n_pad = -(-nb // pad) * pad - nb
+    real = torch.arange(nb + n_pad, device=M.device) < nb
+    s, bi, bj = (torch.cat([t, t[:1].expand(n_pad)]) for t in (s, bi, bj))
+    return s, bi, bj, real
+
+
+def gather_tiles(X, M, B, pad=1, g=2, bc='outflow', offsets=OFFSETS, blocks=None):
     '''
     BT-RASA: gather every active B x B block of a level as one tile with g ghost cells.
     X [Bt, C, n, n] level values, M [Bt, n, n] bool mask, B block size,
     pad: block count rounded up to a multiple of pad (fixed shapes), g ghost cells (2 for 17 taps),
-    bc boundary condition (ghost_pad), offsets [K, 2] tap offsets (default the 17 taps; |offset| <= g)
+    bc boundary condition (ghost_pad), offsets [K, 2] tap offsets (default the 17 taps; |offset| <= g),
+    blocks: active_blocks(M, B, pad) if already built (then no GPU -> CPU sync here)
     ->
     taps [nb * B * B, K, C], (b, i, j) each [nb * B * B], keep [nb * B * B] bool
 
@@ -63,13 +79,7 @@ def gather_tiles(X, M, B, pad=1, g=2, bc='outflow', offsets=OFFSETS):
     '''
     C, T = X.shape[1], B + 2 * g
 
-    # active blocks
-    act = F.max_pool2d(M.float()[:, None], B)[:, 0].bool()     # [Bt, n/B, n/B]
-    s, bi, bj = act.nonzero(as_tuple=True)                     # [nb] each
-    nb = len(s)
-    n_pad = -(-nb // pad) * pad - nb
-    real = torch.arange(nb + n_pad, device=X.device) < nb
-    s, bi, bj = (torch.cat([t, t[:1].expand(n_pad)]) for t in (s, bi, bj))
+    s, bi, bj, real = active_blocks(M, B, pad) if blocks is None else blocks
 
     # pad once, then one strided view: tile (p, q) covers cells pB - g ... pB + B + g - 1
     Xp = ghost_pad(X, g, bc)
@@ -86,7 +96,7 @@ def gather_tiles(X, M, B, pad=1, g=2, bc='outflow', offsets=OFFSETS):
     j = (bj[:, None, None] * B + r[None, None, :]).expand(-1, B, B).reshape(-1)
     b = s[:, None, None].expand(-1, B, B).reshape(-1)
 
-    keep = M[b, i, j] & real.repeat_interleave(B * B)
+    keep = M[b, i, j] & real[:, None].expand(-1, B * B).reshape(-1)     # = real.repeat_interleave(B * B)
     return taps, (b, i, j), keep
 
 

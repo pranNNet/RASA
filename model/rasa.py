@@ -15,6 +15,7 @@ from model.decode import Decoder
 from model.consistency import build_levels, level_consistency
 from model.refinement import refinement_masks
 from model.stencil import gather_stencil, CENTER
+from model.damping import damp_oscillations
 
 
 
@@ -28,6 +29,7 @@ class RASA(nn.Module):
         self.P_inf = cfg['physics']['scale']['P_inf']
         self.a_inf = (self.gamma * self.P_inf / self.rho_inf) ** 0.5
         self.bc = cfg['physics'].get('boundary_condition', 'outflow')   # ghost cells: outflow | periodic
+        self.damping = cfg.get('damping')   # settings of model/damping.py, None = off
         self.out_scale = self.a_inf * cfg['physics']['domain']['dt'] / min(cfg['physics']['domain']['Ly'], cfg['physics']['domain']['Lx'])
 
         self.build_network(cfg)
@@ -102,10 +104,34 @@ class RASA(nn.Module):
         taps, idx = gather_stencil(X, M, self.bc)
         return taps, idx, None
 
+    def blocks(self, M):
+        '''
+        tile models (BT-RASA, BW-RASA): the active-block list of mask M (stencil.active_blocks, one GPU -> CPU sync),
+        which gather(X, M, blocks) then uses without a sync. None: per-cell gather, so no level graphs (level_update).
+        '''
+        return None
+
+    def level_update(self, l, X, M, *blocks):
+        '''
+        one level of a tile model as the body of one CUDA graph: gather from the block list, the network pass (in
+        chunks, as chunked_update) and the write-back. X [Bt, C, nx, ny] level, M its mask, blocks = self.blocks(M)
+        -> new level [Bt, C, nx, ny]. Computed cells that are not kept are written to a spare row that is then dropped,
+        so no sync is needed to list the kept cells, and the kept values are exactly the network's.
+        '''
+        taps, (b, i, j), keep = self.gather(X, M, blocks)
+        net, size = self.network(), self.cfg.get('execution', {}).get('chunk_size') or len(taps)
+        x_new = torch.cat([net(t, l)[0] for t in taps.split(size)])
+        Bt, C, nx, ny = X.shape
+        flat = X.permute(0, 2, 3, 1).reshape(-1, C)
+        flat = torch.cat([flat, flat[:1]])                              # spare row
+        flat[torch.where(keep, (b * nx + i) * ny + j, len(flat) - 1)] = x_new
+        return flat[:-1].view(Bt, nx, ny, C).permute(0, 3, 1, 2).contiguous()
+
     def graphs_on(self, X):
         '''
         execution.cuda_graphs: replay fixed-shape parts of an inference call as CUDA graphs (one launch instead of
         hundreds). Only in eval mode, without gradients, on the GPU. Same kernels as eager, so the same numbers.
+        Tile models on plain calls (no return_levels / return_attn): each level is one graph (level_update).
         Graphs read the weights where they sit: load_state_dict is fine, but move the model (.to) before the first call.
         '''
         return (self.cfg.get('execution', {}).get('cuda_graphs', False) and X.is_cuda
@@ -205,9 +231,11 @@ class RASA(nn.Module):
     def change(self, X_new, Ms, X0_raw):
         '''
         X_new updated levels, Ms masks, X0_raw input -> dX0 [B, 4, Nx, Ny]: level consistency, then the change of
-        the finest grid in raw primitives
+        the finest grid in raw primitives. With a damping block in the config, the new state is damped first
         '''
         Y0 = level_consistency(list(X_new), list(Ms), self.gamma, bc=self.bc)[0]
+        if self.damping:
+            Y0 = damp_oscillations(Y0, self.bc, **self.damping)
         return self.from_model_vars(Y0) - X0_raw
 
     def forward(self, X0, return_levels=False, return_attn=False):
@@ -236,7 +264,15 @@ class RASA(nn.Module):
 
         # ---- one network pass per level ----
         X_new, levels, attn = [], [], []
+        merged = graphs and not (return_levels or return_attn)
         for l, (X, M) in enumerate(zip(Xs, Ms)):
+            blocks = self.blocks(M) if merged else None
+            if blocks is not None:  # tile model: gather, network and write-back as one graph per level and block count
+                X_new.append(X if len(blocks[0]) == 0 else self.graphed(
+                    ('level_update', l, len(blocks[0]), self.network() is getattr(self, '_compiled', None)),
+                    lambda *a, l=l: self.level_update(l, *a), X, M, *blocks))
+                continue
+
             #17 taps of every query cell at curr level, read from curr state
             taps, (b, i, j), keep = self.gather(X, M) # [Q, 17, 4], [Q] x3, [Q] or None
 

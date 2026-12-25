@@ -1,0 +1,72 @@
+# FR-RASA training config (predictor_corrector_damped, k = 4): as experiments/fr_rasa/cascade/train_config.yaml except the 5-stage template.
+
+data:
+  config: ./experiments/fr_rasa/dataset_config.yaml   # step_stride must stay 1: k is applied by the train loop
+
+batch:
+  size: 16
+  num_workers: 4
+  epoch_fraction: 0.5
+
+optim:
+  lr: 1.0e-3
+  weight_decay: 1.0e-4
+  warmup_steps: 200
+  lr_min: 1.0e-5
+  grad_clip: 1.0
+
+loss:
+  boundary_weight: 2.0
+  level_weight: [1, 1.5, 2]
+  grad_weight: 0.0
+
+# Each batch draws K (pushforward calls) in 1..K_max and k (step in snapshots) in 1..k_max.
+# Validation runs at the stage's k_max. Early stopping off (patience = max_epochs).
+# 5-stage template for target step 4 (BT-RASA master doc, Training): no stage raises k_max and K_max together.
+stage1:
+  K_max: 1
+  k_max: 1
+  lr: 5.0e-4
+  max_epochs: 250
+  patience: 250
+stage2:
+  K_max: 4
+  k_max: 1
+  lr: 1.0e-4
+  max_epochs: 40
+  patience: 40
+stage3:
+  K_max: 4
+  k_max: 2
+  k_sampling: uniform
+  lr: 1.0e-4
+  max_epochs: 40
+  patience: 40
+stage4:
+  K_max: 4
+  k_max: 4
+  k_sampling: proportional   # k = 1 and 2 (no forecast read) drawn 30% of the time
+  lr: 1.0e-4
+  max_epochs: 40
+  patience: 40
+stage5:
+  K_max: 16
+  k_max: 4
+  k_sampling: proportional
+  lr: 1.0e-4
+  max_epochs: 80
+  patience: 80
+
+val:
+  every_epochs: 1
+  rollout_steps: 30   # model calls; 30 x k = 4 = 120 snapshots
+
+log:
+  tensorboard_dir: runs/
+  every_steps: 10
+  image_every_epochs: 5
+
+run:
+  seed: 0
+  checkpoint_dir: checkpoints/
+  keep_best: val_loss

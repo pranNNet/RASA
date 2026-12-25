@@ -8,7 +8,14 @@ the bare base, so the reference and the arms share one code path):
                            Euclidean, level cells): payload [dR, (i/d) dR, (j/d) dR] / d, router features asinh(dR / (d h))
   arms.cascade             coarsest level first, every level but the finest on all its cells (also under finer levels);
                            each finer level reads the next coarser level's change over the step (new - old) as 9 extra
-                           taps (parent cell and its 8 neighbours). Zero at the coarsest level
+                           taps (parent cell and its 8 neighbours). Zero at the coarsest level. Options (cascade section):
+                           stop_gradient   the finer level's loss does not train the coarser pass through this change
+                           forecast_above  level l reads it only when k / 2^l > forecast_above (0: always); a coarser
+                                           level steps under the finer ones only when some level reads
+                           3 levels: where only L2 covers L1's grid, L1's change is L2's, brought up (upsample)
+                           read_as         taps | two_times: no extra taps; the change, brought to the finer grid with
+                                           level consistency's upsample, is read at the 17 own taps as a second set of
+                                           values with its own coefficients (predictor-corrector)
   arms.far_field_operator  an operator (far_field_operator.type: unet | windowed_attention) predicts the change of the
                            L1 state over the step. read_as predicted_state: taps read start + predicted change (up to
                            L0 with level consistency's upsample: bilinear, each 2 x 2 block shifted to average back)
@@ -16,15 +23,19 @@ the bare base, so the reference and the arms share one code path):
                            9 extra taps (L0: parent and neighbours; L1: own cell and neighbours)
   arms.multi_stage         BT-RASA as the rate in a fixed Runge-Kutta scheme (multi_stage.scheme: rk2 midpoint | rk4).
                            Each pass is a full call at its stage step; multi_stage.masks: per_stage | start
-  masks                    start | start_and_l1_end (2 levels: L1 steps everywhere first, L0 mask = start mask union the
-                           refinement indicator on L1's new state)
+  masks                    start | start_and_l1_end (coarser levels step first; each finer level's region = its start
+                           region union the refinement indicator on the next coarser level's new state)
 Extra taps (cascade, operator read as taps): payload [dC, a dC, b dC], dC the change (velocity parts / local c, as dR),
 (a, b) the offset in cells of the coarser field. Router features asinh(dC / h). Network, levels, level consistency: BT-RASA's.
+Two times: payload [dR, i dR, j dR, dP, i dP, j dP], dP the predicted change at the tap (scaled as dR); router features
+[asinh(dR / h), (i, j), asinh(dP / h)] (embed.N_tap 10). dP = 0 when no forecast is read. dP's weights
+start at zero, so an untrained forecast changes nothing.
 '''
 import torch
 import torch.nn.functional as F
 
 from model.bt_rasa.bt_rasa import BTRASA
+from model.rpa.stencil_heads import StencilHeads
 from model.rpa.payload import payload
 from model.consistency import build_levels, level_consistency, upsample
 from model.refinement import refinement_masks, down
@@ -54,22 +65,36 @@ class FRRASA(BTRASA):
         arms = cfg.get('arms') or {}
         self.wider_core = arms.get('wider_core', False)
         self.cascade = arms.get('cascade', False)
+        cas = cfg.get('cascade') or {}
+        self.stop_gradient, self.forecast_above = cas.get('stop_gradient', False), cas.get('forecast_above', 0)
+        self.two_times = self.cascade and cas.get('read_as', 'taps') == 'two_times'
         self.operator_on = arms.get('far_field_operator', False)
         self.multi_stage = arms.get('multi_stage', False)
+        assert not (self.multi_stage and self.damping), 'multi_stage does not end in RASA.change, so it cannot use damping'
         ffo = cfg.get('far_field_operator') or {}
         self.read_as = ffo.get('read_as', 'predicted_state')
         ms = cfg.get('multi_stage') or {}
         self.scheme, self.stage_masks = ms.get('scheme', 'rk2'), ms.get('masks', 'per_stage')
         self.mask_rule = cfg.get('masks', 'start')
         if self.mask_rule == 'start_and_l1_end':
-            assert cfg['refine']['n_levels'] == 2, 'masks start_and_l1_end is defined for 2 levels'
+            assert cfg['refine']['block_size'] % 2 ** (cfg['refine']['n_levels'] - 1) == 0, \
+                'masks start_and_l1_end: an L0 block must be whole cells of the coarsest level'
 
-        self.extra_taps = self.cascade or (self.operator_on and self.read_as == 'taps')
+        self.extra_taps = (self.cascade and not self.two_times) or (self.operator_on and self.read_as == 'taps')
         assert not (self.cascade and self.operator_on and self.read_as == 'taps'), 'one set of extra taps only'
 
         own = WIDE_OFFSETS if self.wider_core else OFFSETS
         self.own, self.n_own, self.g = own, len(own), (REACH if self.wider_core else 2)   # CPU copy for the gather
         self.set_taps(torch.cat([own, COARSE_OFFSETS]) if self.extra_taps else own)
+        if self.two_times:
+            assert not self.wider_core and self.keys == 'psi' and cfg['embed']['N_tap'] == 10, \
+                'two_times: 17 own taps, head keys psi, embed.N_tap 10'
+            sh = cfg['stencil_heads']
+            self.Heads = StencilHeads(d_model=cfg['attn']['d_model'], N_heads=sh['N_heads'], d_k=sh['d_k'],
+                                      N_tap=cfg['tap_lift']['F'], r_max=sh['r_max'], N_val=24)
+            with torch.no_grad():   # the forecast's own weights start at zero: training first reads one when k > forecast_above
+                self.Heads.W_C[..., 12:24] = 0
+                self.Lift.net[0].weight[:, 6:] = 0
         d = own.float().norm(dim=1)
         s = torch.ones(len(own))
         s[17:] = 1 / d[17:]
@@ -82,29 +107,31 @@ class FRRASA(BTRASA):
     # ---------------------------------------- per-cell network ----------------------------------------
     def tap_payload(self, taps):
         '''
-        taps [Q, n_own (+ 9), 4]: state taps (model variables), then the extra taps' change values
-        -> phi [Q, K, 12], state taps [Q, n_own, 4]
+        taps [Q, n_own (+ 9 or 17), 4]: state taps (model variables), then the extra taps' (two_times: the own taps') change
+        -> phi [Q, K, 12 (two_times: 24)], state taps [Q, n_own, 4]
         '''
         own, s = taps[:, :self.n_own], self.tap_scale
         phi = payload(own, self.own_offsets * s) * s        # base taps: s = 1, BT-RASA's payload
-        if self.extra_taps:
+        if self.extra_taps or self.two_times:
             x_c = own[:, CENTER]
             c = torch.exp(0.5 * (x_c[:, 3] - x_c[:, 0]))
             one = torch.ones_like(c)
-            dC = taps[:, self.n_own:] * torch.stack([one, 1 / c, 1 / c, one], -1)[:, None]     # [Q, 9, 4]
-            off = self.coarse_offsets.to(dC)
-            phi = torch.cat([phi, torch.cat([dC, off[:, 0, None] * dC, off[:, 1, None] * dC], -1)], 1)
+            dC = taps[:, self.n_own:] * torch.stack([one, 1 / c, 1 / c, one], -1)[:, None]     # [Q, 9 or 17, 4]
+            off = (self.own_offsets if self.two_times else self.coarse_offsets).to(dC)
+            phi = torch.cat([phi, torch.cat([dC, off[:, 0, None] * dC, off[:, 1, None] * dC], -1)],
+                            -1 if self.two_times else 1)        # same taps, more values | more taps
         return phi, own
 
-    def gather(self, X, M, C=None, r=2):
+    def gather(self, X, M, C=None, r=2, blocks=None):
         '''
         X [B, 4, n, n] level, M [B, n, n] cells to compute (whole blocks are computed, keep marks M)
         C [B, 4, n/r, n/r] coarser field for the extra taps (None: zeros), r 2 (parent) or 1 (own cell)
+        blocks: self.blocks(M) if already built (then no GPU -> CPU sync here)
         -> taps [Q, K, 4], (b, i, j), keep
         '''
         taps, (b, i, j), keep = gather_tiles(X, M, self.cfg['refine']['block_size'],
                                              pad=self.cfg.get('execution', {}).get('block_pad', 1),
-                                             g=self.g, bc=self.bc, offsets=self.own)
+                                             g=self.g, bc=self.bc, offsets=self.own, blocks=blocks)
         if self.extra_taps:
             if C is None:
                 ext = taps.new_zeros(len(b), 9, taps.shape[-1])
@@ -113,6 +140,12 @@ class FRRASA(BTRASA):
                 o = self.coarse_offsets
                 ext = Cp[b[:, None], i[:, None] // r + 1 + o[:, 0], j[:, None] // r + 1 + o[:, 1]]   # [Q, 9, 4]
             taps = torch.cat([taps, ext], 1)
+        if self.two_times:      # the coarser change on this level's grid, at the same taps (blocks: same M)
+            P = torch.zeros_like(taps) if C is None else gather_tiles(
+                upsample(C, self.bc), M, self.cfg['refine']['block_size'],
+                pad=self.cfg.get('execution', {}).get('block_pad', 1), g=self.g, bc=self.bc, offsets=self.own,
+                blocks=blocks)[0]
+            taps = torch.cat([taps, P], 1)                                           # [Q, 34, 4]
         return taps, (b, i, j), keep
 
     def level_step(self, X, M, l, dt, C=None, r=2, return_attn=False):
@@ -129,13 +162,56 @@ class FRRASA(BTRASA):
         Xl[b, :, i, j] = x
         return Xl, (x, (b, i, j)), [w[k] for w in W]
 
+    def level_update(self, l, X, M, *blocks, dt, C=None, r=2):
+        '''
+        RASA.level_update (one level as the body of one CUDA graph) with the step dt and the coarser field C, r (gather)
+        -> new level [B, 4, n, n], the same values as level_step
+        '''
+        taps, (b, i, j), keep = self.gather(X, M, C, r, blocks)
+        net, size = self.network(), self.cfg.get('execution', {}).get('chunk_size') or len(taps)
+        x = torch.cat([net(t, l, dt=dt)[0] for t in taps.split(size)])
+        B, c, n, _ = X.shape
+        flat = X.permute(0, 2, 3, 1).reshape(-1, c)
+        flat = torch.cat([flat, flat[:1]])                              # spare row: cells that are not kept
+        flat[torch.where(keep, (b * n + i) * n + j, len(flat) - 1)] = x
+        return flat[:-1].view(B, n, n, c).permute(0, 3, 1, 2).contiguous()
+
+    def merged_level_step(self, X, M, l, dt, C=None, r=2, whole=False):
+        '''
+        level_step on plain inference calls with execution.cuda_graphs: level_update as one graph per level, block count
+        and dt. whole: M is the whole grid, so its block list is built once and reused (no sync) -> X_new
+        '''
+        if whole:
+            if not hasattr(self, '_whole_blocks'):
+                self._whole_blocks = {}
+            if M.shape not in self._whole_blocks:
+                self._whole_blocks[M.shape] = self.blocks(torch.ones_like(M))
+            blocks = self._whole_blocks[M.shape]
+        else:
+            blocks = self.blocks(M)
+        if len(blocks[0]) == 0:
+            return X
+        coarse = [] if C is None else [C]
+        key = ('level_update', l, tuple(X.shape), len(blocks[0]), dt, len(coarse), r,
+               self.network() is getattr(self, '_compiled', None))
+        return self.graphed(key, lambda X, M, s, bi, bj, real, *C: self.level_update(
+            l, X, M, s, bi, bj, real, dt=dt, C=C[0] if C else None, r=r), X, M, *blocks, *coarse)
+
     # ---------------------------------------- one pass ----------------------------------------
-    def end_masks(self, X0, M0, X1_new):
-        '''masks start_and_l1_end: L0 = start L0 mask M0 | indicator on L1's new state (blocks); L1 = the rest'''
+    def end_region(self, X, R, Xc_new):
+        '''
+        masks start_and_l1_end, one level: X [B, 4, 2n, 2n] and R [B, 2n, 2n] its state and start region (cells on this
+        level or finer), Xc_new [B, 4, n, n] the coarser level's new state -> R | indicator on Xc_new (blocks)
+        '''
         r = self.cfg['refine']
-        E = refinement_masks([X0, X1_new], r['tol'], r['dilation'], B=r.get('block_size'), bc=self.bc)
-        M0 = M0 | E[0]
-        return [M0, ~down(M0)]
+        return R | refinement_masks([X, Xc_new], r['tol'], r['dilation'], B=r.get('block_size'), bc=self.bc)[0]
+
+    def whole_grid(self, X_new, X, R, dC):
+        '''
+        X_new, X [B, 4, n, n] a level after and before its step, R [B, n, n] the cells it stepped, dC [B, 4, n/2, n/2]
+        the coarser level's change -> X_new with the other cells moved by dC, brought up with upsample
+        '''
+        return torch.where(R[:, None], X_new, X + upsample(dC, self.bc))
 
     def operator_change(self, X1, dt):
         '''
@@ -159,9 +235,10 @@ class FRRASA(BTRASA):
             self._compiled_operator = torch.compile(self.Operator.forward)   # a function, so not a registered module
         return self._compiled_operator
 
-    def one_pass(self, X0_raw, dt, Ms=None, return_attn=False):
+    def one_pass(self, X0_raw, dt, Ms=None, return_attn=False, return_levels=True):
         '''
         X0_raw [B, 4, N, N] raw primitives, dt step, Ms masks (None: start masks of X0_raw)
+        return_levels False (plain calls): levels may be empty; with execution.cuda_graphs each level is then one graph
         -> X_new (levels after the pass, before level consistency), Ms (masks used), levels, attn
         '''
         L = self.cfg['refine']['n_levels']
@@ -187,23 +264,39 @@ class FRRASA(BTRASA):
             else:
                 Xr = [X + at(l) for l, X in enumerate(Xs)]
 
-        coarse_first = self.cascade or self.mask_rule == 'start_and_l1_end'
+        # reads: cascade levels that read the coarser one's change. coarse_first: the coarser levels step before the
+        # finer ones, also under them
+        reads = [self.cascade and l < L - 1 and dt / (self.dt0 * 2 ** l) > self.forecast_above for l in range(L)]
+        coarse_first = any(reads) or self.mask_rule == 'start_and_l1_end'
         region = list(Ms)                   # cells of level l or finer, on l's grid
         for l in range(1, L):
             region[l] = Ms[l] | down(region[l - 1])
 
+        merged = graphs and not (return_levels or return_attn)
         X_new, levels, attn = [None] * L, [None] * L, [None] * L
+        Xc = dC = None                      # the coarser level's new state and change, on its whole grid
         for l in (reversed(range(L)) if coarse_first else range(L)):
-            if l == 0 and self.mask_rule == 'start_and_l1_end':
-                inp = (Xs[0], Ms[0], X_new[1])
-                Ms = (self.graphed(('end_masks', tuple(Xs[0].shape)), self.end_masks, *inp) if graphs
-                      else self.end_masks(*inp))
-            if self.cascade and l < L - 1:
-                ext[l] = (X_new[l + 1] - Xr[l + 1], 2)
-            M = region[l] if (coarse_first and l > 0) else Ms[l]
-            X_new[l], levels[l], attn[l] = self.level_step(Xr[l], M, l, dt, *ext[l], return_attn)
+            if l < L - 1 and self.mask_rule == 'start_and_l1_end':
+                inp = (Xs[l], region[l], Xc)
+                region[l] = (self.graphed(('end_region', tuple(Xs[l].shape)), self.end_region, *inp) if graphs
+                             else self.end_region(*inp))
+            if reads[l]:
+                ext[l] = (dC.detach() if self.stop_gradient else dC, 2)
+            M = region[l] if coarse_first else Ms[l]
+            if merged:                      # with coarse_first the coarsest level steps its whole grid
+                X_new[l] = self.merged_level_step(Xr[l], M, l, dt, *ext[l], whole=coarse_first and l == L - 1)
+            else:
+                X_new[l], levels[l], attn[l] = self.level_step(Xr[l], M, l, dt, *ext[l], return_attn)
+            if coarse_first and l > 0:      # for level l - 1
+                Xc = X_new[l] if l == L - 1 else self.whole_grid(X_new[l], Xr[l], region[l], dC)
+                dC = Xc - Xr[l]
 
-        if coarse_first:                    # score only each level's own cells (no loss under finer levels)
+        if self.mask_rule == 'start_and_l1_end':
+            for l in range(1, L):
+                region[l] = region[l] | down(region[l - 1])
+            Ms = [region[0]] + [region[l] & ~down(region[l - 1]) for l in range(1, L)]
+
+        if coarse_first and not merged:     # score only each level's own cells (no loss under finer levels)
             for l in range(1, L):
                 x, (b, i, j) = levels[l]
                 k = Ms[l][b, i, j].nonzero(as_tuple=True)[0]
@@ -256,7 +349,7 @@ class FRRASA(BTRASA):
             Y_new, out = self.multi_stage_call(X0, h, return_attn)
             dX0 = self.from_model_vars(Y_new) - X0
         else:
-            X_new, Ms, levels, attn = self.one_pass(X0, h, None, return_attn)
+            X_new, Ms, levels, attn = self.one_pass(X0, h, None, return_attn, return_levels)
             if self.graphs_on(X0):
                 n = len(X_new)
                 dX0 = self.graphed(('change', tuple(X0.shape)), lambda *a: self.change(a[:n], a[n:2 * n], a[-1]),

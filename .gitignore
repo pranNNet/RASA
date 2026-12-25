@@ -235,3 +235,5 @@ tests
 *Zone.Identifier
 *.prof
 .claude
+*.err
+*.out

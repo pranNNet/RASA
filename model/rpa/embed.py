@@ -5,6 +5,7 @@ router tokens. Same as v1's model/embed.py, except:
 - tap diffs are dR from the payload (u, v divided by the local c_i, not a_inf)
 - query uses the Mach vector instead of the absolute centre state (keeps Euler scaling exact)
 - also returns the tap features, which the wave heads use as keys
+- 24 payload values (FR-RASA two_times): 4 more tap features, the predicted change at the tap
 - level_input False (BT-RASA ablation): the level index is left out of the query (N_query 3)
 '''
 import torch
@@ -49,6 +50,8 @@ class Encoder(nn.Module):
         pos_off = self.offsets.expand(Q, -1, -1)       # [Q, K, 2]
 
         tap_feat = torch.cat([tap_diff, pos_off], dim=-1)       # [Q, 17, 6]
+        if phi.shape[-1] == 24:     # FR-RASA two_times: the predicted change at the tap, phi[12:16]
+            tap_feat = torch.cat([tap_feat, torch.asinh(phi[..., 12:16] / (2**l * self.dx))], dim=-1)   # [Q, 17, 10]
         tap_embed = self.proj_tap(tap_feat)
 
         # QUERY EMBEDDING

@@ -22,14 +22,17 @@ from model.bt_rasa.bt_rasa import BTRASA, BTRASABase
 from model.bt_rasa_c.bt_rasa_c import BTRASAC
 from model.ls_rasa.ls_rasa import LSRASA
 from model.fr_rasa.fr_rasa import FRRASA
+from model.bw_rasa.bw_rasa import BWRASA
 from train.dataset import RASADataset
 from train.loss import per_level_loss
 
-STAGES = ['stage1', 'stage2', 'stage3'] #should be an input parameter to the training
+def stages(train_cfg):
+    '''stage names in training order: the train config's stage<n> keys, sorted by n'''
+    return sorted((k for k in train_cfg if k.startswith('stage') and k[5:].isdigit()), key=lambda k: int(k[5:]))
 MODELS = {'RASA': RASA, 'RPA': RPA, 
           'RPAC': RPAC, 'RFA': RFA, 
           'BT-RASA': BTRASA, 'BT-RASA-base': BTRASABase, 'BT-RASA-C': BTRASAC,
-          'LS-RASA': LSRASA, 'FR-RASA': FRRASA}   # model_cfg['type'] -> class
+          'LS-RASA': LSRASA, 'FR-RASA': FRRASA, 'BW-RASA': BWRASA}   # model_cfg['type'] -> class
 
 # Helper
 def sample_k(k_max, how='uniform', generator=None):
@@ -90,26 +93,27 @@ def train_RASA(train_cfg_path, model_cfg_path, data_cfg_path, restart = False):
     writer = SummaryWriter(os.path.join(train_cfg['log']['tensorboard_dir'], model_cfg['name']))
 
     # START AT BEGINNING OR AT LAST SAVED
+    stage_names = stages(train_cfg)
     first, step, state = 0, 0, None
     last = os.path.join(ckpt_dir, 'last.pt')
     if os.path.exists(last) and restart:
         state = torch.load(last, map_location=device)
-        first, step = STAGES.index(state['stage']), state['step']
+        first, step = stage_names.index(state['stage']), state['step']
         if state['done']:
             first, state = first + 1, None
 
     # TRAINING LOOP
-    for n in range(first, len(STAGES)):
+    for n in range(first, len(stage_names)):
 
         if state is not None:       # resume at this stage
             model.load_state_dict(state['model'])
         elif n > 0:
-            best = os.path.join(ckpt_dir, f'{STAGES[n - 1]}_best.pt') #start from previous stage's best
+            best = os.path.join(ckpt_dir, f'{stage_names[n - 1]}_best.pt') #start from previous stage's best
             model.load_state_dict(torch.load(best, map_location=device))
 
         step = run_stage(
             model=model,
-            stage_name=STAGES[n],
+            stage_name=stage_names[n],
             train_cfg=train_cfg,
             data_cfg=data_cfg,
             device=device,
@@ -124,7 +128,7 @@ def train_RASA(train_cfg_path, model_cfg_path, data_cfg_path, restart = False):
     writer.close()
 
     # final model = best checkpoint of the last stage, not the last epoch
-    best = os.path.join(ckpt_dir, f'{STAGES[-1]}_best.pt')
+    best = os.path.join(ckpt_dir, f'{stage_names[-1]}_best.pt')
     model.load_state_dict(torch.load(best, map_location=device))
     torch.save(model.state_dict(), os.path.join(model_cfg['model_save_dir'], f'model.pt'))
     return model
@@ -149,7 +153,6 @@ def run_stage(model, stage_name,
     grad_weight = train_cfg['loss']['grad_weight']
     inv_k = train_cfg['loss'].get('inv_k_weight', False)     # LS-RASA gate 4: weight each step's loss by 1/k
     G = train_cfg[stage_name].get('grad_steps', 1)           # last G steps of each batch trained, gradients through all G
-    metric = 'val_loss' if stage_name =='stage1' else 'rollout_l1'
 
     # LS-RASA: k drawn per batch from 1..k_max; a window holds K_max calls at the largest step
     k_max = train_cfg[stage_name].get('k_max', 1)
@@ -200,12 +203,16 @@ def run_stage(model, stage_name,
                                                            eta_min=train_cfg['optim']['lr_min'])],
                                          milestones=[train_cfg['optim']['warmup_steps']])
 
-    start, best, bad = 0, float('inf'), 0
+    # <stage>_best.pt: best of the latest n_window epochs. Early stopping: val_loss
+    n_window = max(1, round(train_cfg['run'].get('checkpoint_window', 0.2) * train_cfg[stage_name]['max_epochs']))
+    start, best, bad, window = 0, float('inf'), 0, []       # window: (score, weights) per epoch
+    stable = (float('inf'),)                                # best score of any epoch (<last stage>_most_stable.pt)
     # load state if restarting
     if state is not None:
         optimizer.load_state_dict(state['optimizer'])
         scheduler.load_state_dict(state['scheduler'])
         start, best, bad = state['epoch'] + 1, state['best'], state['bad']
+        window, stable = state.get('window', []), state.get('stable', stable)
 
     print('---------------------', stage_name.upper(), '---------------------')
 
@@ -233,7 +240,8 @@ def run_stage(model, stage_name,
                 clip=train_cfg['optim']['grad_clip'],
                 kw=step_kw(model, k),
                 weight=1 / k if inv_k else 1.0,
-                G=G
+                G=G,
+                save_dir=ckpt_dir
             )
             if cuda:
                 torch.cuda.synchronize()
@@ -286,28 +294,38 @@ def run_stage(model, stage_name,
             )
         print(f'Epoch {epoch}:', val, flush=True)
 
-        if val[metric] < best:
-            best, bad = val[metric], 0
-            torch.save(model.state_dict(), os.path.join(ckpt_dir, f'{stage_name}_best.pt'))
+        # best checkpoint: lowest val_loss (stage1), fewest blowups then lowest rollout_l1 (later stages)
+        score = (val['val_loss'],) if stage_name == 'stage1' else (val['rollout_blowups'], val['rollout_l1'])
+        window = (window + [(score, {k: v.detach().cpu().clone() for k, v in model.state_dict().items()})])[-n_window:]
+        torch.save(min(window, key=lambda w: w[0])[1], os.path.join(ckpt_dir, f'{stage_name}_best.pt'))
+        if stage_name == stages(train_cfg)[-1] and score < stable:   # same score, but over the whole last stage
+            stable = score
+            torch.save(window[-1][1], os.path.join(ckpt_dir, f'{stage_name}_most_stable.pt'))
+
+        if val['val_loss'] < best:
+            best, bad = val['val_loss'], 0
         else:
             bad += 1
 
         done = bad >= train_cfg[stage_name]['patience'] or epoch == train_cfg[stage_name]['max_epochs'] - 1
         torch.save({'stage': stage_name, 'epoch': epoch, 'step': step, 'best': best, 'bad': bad, 'done': done,
+                    'window': [] if done else window, 'stable': stable,
                     'model': model.state_dict(), 'optimizer': optimizer.state_dict(), 'scheduler': scheduler.state_dict()},
-                    os.path.join(ckpt_dir, 'last.pt'))
+                    os.path.join(ckpt_dir, 'last.pt.tmp'))
+        os.replace(os.path.join(ckpt_dir, 'last.pt.tmp'), os.path.join(ckpt_dir, 'last.pt'))   # a job killed mid-save keeps the old last.pt
         if done:
             break
 
     return step
 
 def train_step(model, optimizer, scheduler, x, K, boundary_weight, level_weight, grad_weight, clip,
-               kw=None, weight=1.0, G=1):
+               kw=None, weight=1.0, G=1, save_dir='.'):
     '''
     x [B, >= K+G, 4, N, N] raw frames, one model call apart. K-1 steps without grad, then G trained steps chained
     with gradients kept (each step's prediction is the next step's input), each scored against its true frame;
     loss = mean over the G steps. G = 1 is plain pushforward.
-    kw: model call arguments (LS models: {'k': k}), weight: loss weight (LS gate 4: 1/k)
+    kw: model call arguments (LS models: {'k': k}), weight: loss weight (LS gate 4: 1/k),
+    save_dir: folder for nan_batch.pt
     -> loss, parts (last step's, plus step<g> = each trained step's loss when G > 1), grad norm before clipping,
        out (last step's)
     '''
@@ -334,7 +352,7 @@ def train_step(model, optimizer, scheduler, x, K, boundary_weight, level_weight,
     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), clip)
     if not (loss.isfinite() and grad_norm.isfinite()):     # skip the update so one bad batch can't NaN the weights
         print(f'non-finite step skipped: loss {loss.item()}, grad_norm {grad_norm.item()}, K {K}', flush=True)
-        torch.save({'x': x.cpu(), 'K': K}, 'nan_batch.pt')  # last bad batch, for debugging
+        torch.save({'x': x.cpu(), 'K': K, **kw}, os.path.join(save_dir, 'nan_batch.pt'))  # last bad batch, for debugging
         optimizer.zero_grad(set_to_none=True)
         return loss.item(), parts, grad_norm.item(), out
     optimizer.step()

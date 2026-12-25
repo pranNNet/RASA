@@ -27,7 +27,7 @@ from model.bt_rasa.folded_router import TapLift, FoldedRouter, StandardRouter
 from model.rpa.stencil_heads import StencilHeads
 from model.embed import Encoder as BaseEncoder
 from model.decode import Decoder
-from model.stencil import OFFSETS, CENTER, gather_tiles
+from model.stencil import OFFSETS, CENTER, gather_tiles, active_blocks
 
 class BTRASA(RPA):
     own_taps = 17   # stencil.own_taps; BTRASABase keeps 17
@@ -117,13 +117,17 @@ class BTRASA(RPA):
         '''
         return payload(taps, self.Heads.offsets), taps
 
-    def gather(self, X, M):
+    def blocks(self, M):
+        '''active-block list of a level (RASA.blocks)'''
+        return active_blocks(M, self.cfg['refine']['block_size'], self.cfg.get('execution', {}).get('block_pad', 1))
+
+    def gather(self, X, M, blocks=None):
         '''
         tiles: every cell of every active block is computed, keep marks the ones written back
-        own_taps 9: the first 9 taps (the 3 x 3)
+        own_taps 9: the first 9 taps (the 3 x 3). blocks: self.blocks(M) if already built
         '''
         taps, idx, keep = gather_tiles(X, M, self.cfg['refine']['block_size'],
-                                       pad=self.cfg.get('execution', {}).get('block_pad', 1), bc=self.bc)
+                                       pad=self.cfg.get('execution', {}).get('block_pad', 1), bc=self.bc, blocks=blocks)
         return taps[:, :self.own_taps], idx, keep
 
 class BTRASABase(BTRASA):
