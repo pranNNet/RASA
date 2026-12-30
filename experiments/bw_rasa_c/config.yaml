@@ -1,0 +1,45 @@
+# BW-RASA-C model config: conservative BW-RASA (model/bw_rasa_c/bw_rasa_c.py).
+# refine, execution and physics are the same as experiments/bw_rasa/config.yaml.
+
+name: BW-RASA-C
+type: BW-RASA-C
+model_save_dir: ./experiments/bw_rasa_c
+
+refine:
+  n_levels: 3 # M levels: 0 = dx, L1 = 2dx, L2 = 4dx, ... (L{M-1} = 2^(M-1) dx)
+  tol: 0.05
+  dilation: 1 #w: grow L0 by w coarse cells on each side
+  block_size: 4 # B: round each level's region up to B x B blocks of that level; the network writes one block per pass
+
+face_flux:
+  output: face_values   # face_values: velocity, pressure and passing gas at the face, then Euler's formula | fluxes: the 4 fluxes directly
+  N_stencils: 64    # learned stencils shared by all faces and levels
+  N_channels: 64    # width of the conv network
+  r_max: 2.0        # gains = r_max * tanh(.)
+  abs_hidden: 64    # fluxes only: width of the MLP Mach -> flux in uniform gas
+
+flux:   # conservative update, as experiments/bt_rasa_c/config.yaml (model/flux/)
+  limiter: parametrized    # keeps rho', P' positive by scaling face fluxes (flux/positivity.py)
+  theta_eps: 1.0e-5
+  fill: bilinear           # coarse-to-fine fill in level consistency
+  rho_min: 1.0e-6
+  p_min: 1.0e-6
+
+execution:
+  chunk_size: 131072   # cells per network pass (null = all at once). Must be a multiple of block_size^2: whole blocks only
+  checkpoint: false    # recompute each chunk in backward to save memory (training only)
+  block_pad: 64       # active block count rounded up to a multiple of this (fixed shapes)
+  cuda_graphs: false   # true: inference calls replay fixed-shape parts as CUDA graphs. Same outputs
+  compile: false       # true: torch.compile of the network pass. Rounding-level differences
+
+physics:
+  gamma: 1.4
+  domain:
+    Lx: 1.0
+    Ly: 1.0
+    Nx: 256
+    Ny: 256
+    dt: 0.0025
+  scale:
+    rho_inf: 1.0
+    P_inf: 1.0

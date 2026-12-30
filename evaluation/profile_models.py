@@ -5,7 +5,7 @@ Time and peak GPU memory of one model step, for every model in the config, on re
 first test sample (so masks and query counts are real; frames past its end are dropped). Weights are random (seed 0): the cost of a
 step does not depend on them (E2 redo is the exception; it is off in the configs).
 Every model gets the same execution settings from the config (chunk_size, checkpoint).
-No model uses torch.compile, so everything runs eager.
+These runs are eager. The speed-ups (CUDA graphs, torch.compile) are timed separately, see fast_ms.
 
 Per model (saved to cfg['out'] as yaml):
   queries            query cells per level (sums of out['masks'], over the batch)
@@ -15,20 +15,33 @@ Per model (saved to cfg['out'] as yaml):
   parts              per part label: ms per step, GB = largest extra memory in one call.
                      Timed in a second pass with a GPU sync around every call, so this pass is a bit
                      slower than step_ms. other_ms = that pass's step time minus the sum of the parts.
+With cfg['fast'], every model is timed again as it would be used: one state per call and cfg['fast']['execution'] on.
+  fast_ms            ms per snapshot, one number per round: mean over the chosen test samples and frames, warm calls only
+                     (the first calls capture graphs and compile). Rounds go through all models in turn, so a drifting GPU
+                     clock hits them alike. Compare models only within one run of this script
+  fast_used          the speed-ups the model really used (FNO and U-Net have none)
+  fast_difference    largest |difference| of the raw change from the same call without speed-ups (compile: rounding)
+  fast_weights       trained | random (no model.pt). The conservative models' limiter works harder on some states, so
+                     their time depends on the weights
+A model entry can set damping (the filter of model/damping.py), as in evaluate.py.
 
 Run from rasa/:  python -m evaluation.profile_models --config evaluation/configs/profile.yaml
 '''
+import copy
+import gc
 import inspect
+import os
 import sys
 import time
 
 import h5py
+import numpy as np
 import torch
 import yaml
 
 from preprocess.data import load_config, load_window, sample_path, split_indices
 from train.trainloop import MODELS, full_fp32, span
-from evaluation.evaluate import box_average
+from evaluation.evaluate import box_average, load_model
 
 class Parts:
     '''Wraps callables so every call adds its time and extra peak memory to its part label.
@@ -126,6 +139,60 @@ def profile(model, X, cfg, cuda):
     r['other_ms'] = step_ms - sum(p['ms'] for p in r['parts'].values())
     return r
 
+def fast_step(model_cfg, states, fast, device):
+    '''model config, states: list of raw [1, 4, Nx, Nx], fast: cfg['fast'] -> dict(ms, used, difference, weights)'''
+    trained = os.path.exists(os.path.join(model_cfg['model_save_dir'], 'model.pt'))
+    def build(execution):
+        c = copy.deepcopy(model_cfg)
+        c['execution'] = {**(c.get('execution') or {}), **execution}
+        full_fp32(0)
+        return load_model(c, device) if trained else MODELS[c['type']](c).to(device).eval()
+
+    model, cuda = build(fast['execution']), device == 'cuda'
+    with torch.no_grad():
+        ms = np.mean([measure(lambda: model(X), fast['n_warm'], fast['n_rep'], cuda)[0] for X in states]) / span(model, 1)
+        plain = build({k: False for k in fast['execution']})
+        diff = max(float((model(X) - plain(X)).abs().max()) for X in states)
+    used = [name for name, key in (('cuda_graphs', '_graphs'), ('compile', '_compiled')) if getattr(model, key, None)]
+    for name in ('_graphs', '_compiled'):                # these keep the model, and its GPU memory, alive
+        model.__dict__.pop(name, None)
+    if 'compile' in used:
+        torch._dynamo.reset()                            # frees this model's compiled code
+    return {'ms': float(ms), 'used': used, 'difference': diff, 'weights': 'trained' if trained else 'random'}
+
+
+def time_fast(cfg, data_cfg, results, device):
+    '''adds the fast_ entries to results {label: dict}'''
+    fast = cfg['fast']
+    raw = [load_window(sample_path(data_cfg, s), f, 0, data_cfg['step_stride'], data_cfg['gamma'])[0]
+           for s in split_indices(data_cfg)['test'][:fast['samples']] for f in fast['frames']]
+    for _ in range(fast['rounds']):
+        for m in cfg['models']:
+            model_cfg = model_config(m)
+            Nx = model_cfg['physics']['domain']['Nx']
+            states = [torch.from_numpy(box_average(W, Nx, data_cfg['gamma'])).float()[None].to(device) for W in raw]
+            t, r = fast_step(model_cfg, states, fast, device), results.setdefault(m['label'], {})
+            r.setdefault('fast_ms', []).append(t['ms'])
+            r.update(fast_used=t['used'], fast_difference=t['difference'], fast_weights=t['weights'])
+            gc.collect()
+            if device == 'cuda':
+                torch.cuda.empty_cache()
+    print('\nms per snapshot, one state per call, speed-ups on: median [range] over rounds')
+    for m in cfg['models']:
+        r = results[m['label']]
+        v = r['fast_ms']
+        print(f"  {m['label']}: {np.median(v):.2f} [{min(v):.2f}, {max(v):.2f}] | {', '.join(r['fast_used']) or 'no speed-ups'}"
+              f" | {r['fast_weights']} weights | largest difference {r['fast_difference']:.1e}")
+
+
+def model_config(m):
+    '''model entry -> its config, with the entry's damping if it sets one'''
+    model_cfg = load_config(m['config'])
+    if 'damping' in m:
+        model_cfg['damping'] = m['damping']
+    return model_cfg
+
+
 if __name__ == '__main__':
     import argparse
     p = argparse.ArgumentParser()
@@ -144,7 +211,7 @@ if __name__ == '__main__':
 
     results = {}
     for m in cfg['models']:
-        model_cfg = load_config(m['config'])
+        model_cfg = model_config(m)
         model_cfg.setdefault('execution', {}).update(cfg['execution'])     # same chunking for every model
         Nx = model_cfg['physics']['domain']['Nx']
         X = torch.stack([torch.from_numpy(box_average(W, Nx, data_cfg['gamma'])).float() for W in raw]).to(device)
@@ -159,6 +226,9 @@ if __name__ == '__main__':
         print(f"{m['label']}: Q {r['queries']} | step {r['step_ms']:.1f} ms, {r['step_GB']:.2f} GB"
               + (f" | train {r['train_ms']:.1f} ms, {r['train_GB']:.2f} GB" if 'train_ms' in r else '')
               + f" | {parts}, other {r['other_ms']:.1f} ms")
+
+    if cfg.get('fast'):
+        time_fast(cfg, data_cfg, results, device)
 
     with open(cfg['out'], 'w') as f:
         yaml.safe_dump(results, f, sort_keys=False)

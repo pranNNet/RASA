@@ -1,0 +1,38 @@
+# BW-RASA with damping. Same as experiments/bw_rasa/config.yaml except name, save dir and the damping block.
+
+name: BW-RASA-damped
+type: BW-RASA
+model_save_dir: ./experiments/bw_rasa_damped
+
+refine:
+  n_levels: 3 # M levels: 0 = dx, L1 = 2dx, L2 = 4dx, ... (L{M-1} = 2^(M-1) dx)
+  tol: 0.05
+  dilation: 1 #w: grow L0 by w coarse cells on each side
+  block_size: 4 # B: round each level's region up to B x B blocks of that level; the network writes one block per pass
+
+block_write:
+  N_stencils: 64   # learned stencils shared by all cells and levels
+  N_hidden: 384    # width of the MLP: tile -> N_hidden -> N_hidden -> B * B * N_stencils gains
+  r_max: 2.0       # gains = r_max * tanh(.), as BT-RASA's stencil heads
+
+damping:   # smooths false short-wave oscillations in the new state after every call (model/damping.py). No block = off
+  sensor_least: 0.002   # a peak or dip of log rho or log P counts if its second difference is above this
+  sensor_window: 13     # cells along the axis (odd) in which peaks and dips are counted
+  sensor_peaks: 3       # a cell is flagged from this many peaks and dips on
+
+execution:
+  chunk_size: 131072   # cells per network pass (null = all at once). Must be a multiple of block_size^2: whole blocks only
+  checkpoint: false    # recompute each chunk in backward to save memory (training only)
+  block_pad: 64       # active block count rounded up to a multiple of this (fixed shapes)
+
+physics:
+  gamma: 1.4
+  domain:
+    Lx: 1.0
+    Ly: 1.0
+    Nx: 256
+    Ny: 256
+    dt: 0.0025
+  scale:
+    rho_inf: 1.0
+    P_inf: 1.0

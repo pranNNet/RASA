@@ -23,10 +23,17 @@ so any mix of models can be compared.
                            (conservative models only: 0 up to rounding if the step conserves)
   floor         [S, T, L]  floored cells per level (conservative models only)
   blowup_step   [S]        first snapshot with NaN/inf or rho, P <= 0 (-1 if none). The conservative models' floor
-                           keeps rho, P > 0, so for them this only catches NaN/inf: watch floor instead
+                           keeps rho, P > 0, so for them this only catches NaN/inf: watch failed_step instead
+  worst_block_error [S, T] the scored frame is cut into square blocks, ev['failure']['blocks'] along y: RMSE of the worst
+                           block / standard deviation of the whole true field, largest of the model variables (u and v are
+                           divided by the spread of the velocity vector, so a component at rest cannot blow it up).
+                           Failures start in a small patch, which vrmse averages away
+  failed_step   [S]        first snapshot with worst_block_error above ev['failure']['limit'], or the blowup (-1 if neither).
+                           Both only if ev has a 'failure' block; the limit is saved as failure_limit
   queries       [S, T, L]  query cells per level (sums of out['masks'])
   step_time     [T]        seconds per snapshot (call time / snapshots per call), mean over samples (one untimed
-                           warm-up step first)
+                           warm-up step first). Calls ask for the masks too, which turns part of the speed-ups off: compare
+                           models with profile_models.py's fast_ms instead
   peak_mem      [S, T]     peak GPU memory of the model call, GB (inference, no_grad; NaN on CPU)
   computed      [S, T, L]  cells the network computes per level (whole active blocks; = queries without blocks)
   pad_cells     [S, T, L]  extra cells from padding blocks (execution.block_pad), computed and thrown away
@@ -48,8 +55,19 @@ Eval config model entries: {label, config} plus optional
   substeps: 2      the model is built with dt / substeps and called substeps times per snapshot (smaller Courant
                    number, same snapshots). Cost metrics stay per snapshot: queries, computed and pad_cells are summed
                    over the calls, block_waste is their mean, step_time and peak_mem cover all of them
-  boundary_condition: periodic   overrides the model config's physics.boundary_condition (ghost cells: outflow |
-                   periodic) for this entry, so one trained model can be scored both ways
+  boundary_condition: periodic   overrides the dataset config's and the model config's boundary_condition for this
+                   entry, so one trained model can be scored both ways
+  damping: {sensor_least: ..., sensor_window: ..., sensor_peaks: ...}   the filter of model/damping.py, on for this entry
+                   (give it its own label). Without it the model config decides
+
+A dataset config can describe its flow with (all optional):
+  steps: 240       rollout length in snapshots, instead of the eval config's
+  boundary_condition: periodic   the edges the data was made with, set for every model: outflow | periodic | a mapping with
+                   walls and solid blocks (model/walls.py)
+  title: ...       name of the set in plot_eval.py's figure over test sets
+Solid blocks are left out of every error, total and shock measure, and shock cells are not looked for right beside them
+(the gradient there would use the solid's frozen values). The spectrum region must not contain solid cells.
+Periodic edges: shock cells and shock_dist do not wrap across them, so shock_dist can come out too large there.
 
 Run from rasa/:  python -m evaluation.evaluate [--config evaluation/configs/eval_config.yaml] [--families bt_rasa cons_rasa]
                  [--data experiments/<name>/dataset_config.yaml]   (another test set: results go to out_dir/<name>/)
@@ -72,14 +90,14 @@ def to_conserved(W, gamma):
 
 
 def box_average(W, n, gamma):
-    '''raw primitives [..., 4, N, N] -> [..., 4, n, n]: average the conserved values over c x c boxes, c = N/n'''
+    '''raw primitives [..., 4, Nx, N] -> [..., 4, Nx/c, n]: average the conserved values over c x c boxes, c = N/n'''
     N = W.shape[-1]
     if N == n:
         return W
     assert N % n == 0, f'{N} is not a multiple of {n}'
     c = N // n
     U = to_conserved(W, gamma)
-    U = U.reshape(U.shape[:-2] + (n, c, n, c)).mean(axis=(-3, -1))
+    U = U.reshape(U.shape[:-2] + (W.shape[-2] // c, c, n, c)).mean(axis=(-3, -1))
     return to_primitive(U, gamma)
 
 
@@ -161,32 +179,73 @@ def edge_to_raw(edge, gamma, sc):
     return edge * np.array([r, r * a_inf, r * a_inf, sc['P_inf']])
 
 
-def reference_totals(W0, gamma, sc):
-    '''true frame 0 -> scale per conserved variable: mean mass, mean mass * a_inf (twice), mean energy'''
+def gas_cells(model_cfg, shape):
+    '''model config, shape (n, m) of the scored frames -> bool [n, m]: False in the solid blocks of
+    physics.boundary_condition ([x0, x1, y0, y1] in units of Lx)'''
+    gas, bc = np.ones(shape, bool), model_cfg['physics'].get('boundary_condition')
+    for b in (bc.get('solid_blocks') or []) if isinstance(bc, dict) else []:
+        cells = np.array(b) * shape[1] / model_cfg['physics']['domain']['Lx']     # the domain is Lx long in y
+        i0, i1, j0, j1 = np.rint(cells).astype(int)
+        assert np.allclose(cells, [i0, i1, j0, j1]), f'solid block {b} does not lie on cell faces at score_res'
+        gas[i0:i1, j0:j1] = False
+    return gas
+
+
+def reference_totals(W0, gamma, sc, gas=None):
+    '''true frame 0 -> scale per conserved variable: mean mass, mean mass * a_inf (twice), mean energy (gas: as score_step)'''
     a_inf = (gamma * sc['P_inf'] / sc['rho_inf']) ** 0.5
     U = to_conserved(W0, gamma)
-    m, E = U[0].mean(), U[3].mean()
+    gas = np.ones(W0.shape[1:], bool) if gas is None else gas
+    m, E = U[0][gas].mean(), U[3][gas].mean()
     return np.array([m, m * a_inf, m * a_inf, E])
 
 
-def score_step(pred, true, ref, gamma, sc, threshold, band):
+def score_step(pred, true, ref, gamma, sc, threshold, band, gas=None):
     '''
-    pred, true [4, n, n] raw primitives at score_res, ref [4] from reference_totals
+    pred, true [4, n, n] raw primitives at score_res, ref [4] from reference_totals, gas [n, n] bool: cells that count
+    (None = all)
     -> l1 [4], l1_band [4], overlap (float), totals_err [4], shock_dist [2], vrmse [4], corr [4]
     '''
     mp, mt = model_vars(pred, sc, gamma), model_vars(true, sc, gamma)
+    gas = np.ones(true.shape[1:], bool) if gas is None else gas
+    clear = ~dilate(~gas, 1)   # not beside a solid cell
     e = np.abs(mp - mt)   # [4, n, n]
-    l1 = e.mean(axis=(1, 2))
+    l1 = e[:, gas].mean(axis=1)
 
-    Sp, St = shock_cells(pred, threshold), shock_cells(true, threshold)
+    Sp, St = shock_cells(pred, threshold) & clear, shock_cells(true, threshold) & clear
     union = (Sp | St).sum()
     overlap = (Sp & St).sum() / union if union else np.nan
-    B = dilate(St, band)
+    B = dilate(St, band) & gas
     l1_band = e[:, B].mean(axis=1) if B.any() else np.full(4, np.nan)
 
-    tot = lambda W: to_conserved(W, gamma).mean(axis=(1, 2))
+    tot = lambda W: to_conserved(W, gamma)[:, gas].mean(axis=1)
     totals_err = np.abs(tot(pred) - tot(true)) / ref
-    return (l1, l1_band, overlap, totals_err, shock_distance(Sp, St)) + field_stats(mp, mt)
+    return (l1, l1_band, overlap, totals_err, shock_distance(Sp, St)) + field_stats(mp[:, None, gas], mt[:, None, gas])
+
+
+def worst_block_error(pred_mv, true_mv, blocks, gas=None):
+    '''
+    model variables [4, n, m] pred and true, blocks: square blocks along the last axis, gas [n, m] bool: cells that count
+    (None = all) -> RMSE of the worst block / standard deviation of the whole true field, largest of the 4 variables
+    '''
+    n, m = true_mv.shape[1:]
+    b = m // blocks
+    assert m % blocks == 0 and n % b == 0, f'{n} x {m} cells do not split into blocks of {m} / {blocks} cells'
+    gas = np.ones((n, m), bool) if gas is None else gas
+    var = true_mv[:, gas].var(axis=1)
+    var[1:3] = var[1:3].sum()                       # u, v: spread of the velocity vector
+    total = lambda A: A.reshape(A.shape[:-2] + (n // b, b, m // b, b)).sum(axis=(-3, -1))
+    cells = total(gas.astype(float))
+    mse = total((pred_mv - true_mv) ** 2 * gas)[:, cells > 0] / cells[cells > 0]
+    known = var > 1e-10                             # a uniform true variable has no scale to compare with
+    return np.sqrt((mse[known] / var[known, None]).max()) if known.any() else np.nan
+
+
+def failed_step(worst, blowup, limit):
+    '''worst_block_error [S, T], blowup_step [S] -> [S]: first snapshot (1-based) above limit, or the blowup; -1 if neither'''
+    over = worst > limit                            # NaN (not scored) is not above
+    first = np.where(over.any(axis=1), over.argmax(axis=1) + 1, -1)
+    return np.where(first > 0, first, blowup)       # scoring stops at the blowup, so first is before it
 
 
 def block_cost(model, X, masks):
@@ -256,12 +315,16 @@ def evaluate_model(model, model_cfg, data_cfg, ev, device='cpu', k=1, precompute
         if sp.get('bands'):
             r['band_edges'] = np.array(sp['bands'])
             r['band_energy'] = nan(S, T, len(sp['bands']) - 1)
+    fail = ev.get('failure')  # optional
+    if fail:
+        r['worst_block_error'], r['failure_limit'] = nan(S, T), np.array(fail['limit'])
     kw = {'k': k} if k != 1 else {}
 
     for s, i in enumerate(idx):
         raw = load_window(sample_path(data_cfg, i), 0, T, data_cfg['step_stride'], gamma)   # [<=T+1, 4, N, N]
         true = box_average(raw.astype(np.float64), R, gamma)
-        ref = reference_totals(true[0], gamma, sc)
+        gas = gas_cells(model_cfg, true.shape[-2:])
+        ref = reference_totals(true[0], gamma, sc, gas)
         if precomputed is not None:
             traj = np.load(os.path.join(precomputed, f'sample_{i:03d}.npy')).astype(np.float64)
             Nx = traj.shape[-1]
@@ -317,7 +380,10 @@ def evaluate_model(model, model_cfg, data_cfg, ev, device='cpu', k=1, precompute
                 tot_old = tot_new
             (r['l1'][s, t - 1], r['l1_shock_band'][s, t - 1], r['shock_overlap'][s, t - 1], r['totals_err'][s, t - 1],
              r['shock_dist'][s, t - 1], r['vrmse'][s, t - 1], r['corr'][s, t - 1]) = \
-                score_step(box_average(p, R, gamma), true[t], ref, gamma, sc, thr, band)
+                score_step(box_average(p, R, gamma), true[t], ref, gamma, sc, thr, band, gas)
+            if fail:
+                r['worst_block_error'][s, t - 1] = worst_block_error(
+                    *(model_vars(W, sc, gamma) for W in (box_average(p, R, gamma), true[t])), fail['blocks'], gas)
 
             if sp:   # spectra on the model grid: box-averaging to R would hide grid noise
                 Ep, Et = ke_spectrum(p, sp['region']), ke_spectrum(box_average(raw[t].astype(np.float64), Nx, gamma),
@@ -330,6 +396,8 @@ def evaluate_model(model, model_cfg, data_cfg, ev, device='cpu', k=1, precompute
                         r.setdefault(f'spectrum_{who}', nan(S, len(sp['steps']), len(E)))[s, j] = E
 
     r['corr_time'] = corr_time(r['corr'], r['blowup_step'], ev.get('corr_threshold', 0.8))
+    if fail:
+        r['failed_step'] = failed_step(r['worst_block_error'], r['blowup_step'], fail['limit'])
     done = np.isfinite(times).sum(axis=0)   # samples that reached each step
     r['step_time'] = np.where(done > 0, np.nansum(times, axis=0) / np.maximum(done, 1), np.nan)
     return r
@@ -375,9 +443,12 @@ def data_name(path):
 def run_entry(m, ev, data_cfg, out_dir, device):
     '''one eval-config model entry (all its step sizes) -> saved <label>[_k<k>].npz files'''
     model_cfg = load_config(m['config'])
-    ev_m = {**ev, 'score_res': m.get('score_res', ev['score_res'])}
-    if m.get('boundary_condition'):
-        model_cfg['physics']['boundary_condition'] = m['boundary_condition']
+    ev_m = {**ev, 'score_res': m.get('score_res', ev['score_res']), 'steps': data_cfg.get('steps', ev['steps'])}
+    bc = m.get('boundary_condition') or data_cfg.get('boundary_condition')
+    if bc:
+        model_cfg['physics']['boundary_condition'] = bc
+    if 'damping' in m:
+        model_cfg['damping'] = m['damping']
     substeps = m.get('substeps', 1)
     model_cfg['physics']['domain']['dt'] /= substeps   # before the model is built: dt sets the Courant number input
     if m.get('precomputed'):
@@ -390,8 +461,9 @@ def run_entry(m, ev, data_cfg, out_dir, device):
                            substeps=substeps if model is not None else 1)
         label, name = (m['label'], m['label']) if k == 1 else (f"{m['label']} (k = {k})", f"{m['label']}_k{k}")
         out = os.path.join(out_dir, f'{name}.npz')
-        np.savez(out, label=label, **r)
-        print('saved', out, '| blowups:', int((r['blowup_step'] > 0).sum()))
+        np.savez(out, label=label, title=data_cfg.get('title', 'Test set'), **r)
+        print('saved', out, '| blowups:', int((r['blowup_step'] > 0).sum()),
+              *(['| failed:', int((r['failed_step'] > 0).sum())] if 'failed_step' in r else []))
 
 
 if __name__ == '__main__':

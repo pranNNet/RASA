@@ -1,4 +1,4 @@
-# Test-only dataset for the generalisation tests (plans/generalisation_tests_plan.md): the 15 test initial states, periodic edges (score with boundary_condition: periodic).
+# Test-only dataset for the generalisation tests (plans/generalisation_tests_plan.md): the 15 test initial states, periodic edges.
 # Same format as experiments/rasa/dataset_config.yaml. Used through --data (evaluate.py, physics_tests.py).
 raw_files:             # your solver's output files for this set (names to fill in), -> sample_000 ... sample_014
   - data/extrapolation/periodic/data_periodic.h5
@@ -9,3 +9,6 @@ split:                 # every sample is a test sample
   train: 0
   val: 0
   test: 15
+title: Periodic edges   # evaluate.py and plot_eval.py read this and the entries below
+steps: 240             # rollout length in snapshots
+boundary_condition: periodic

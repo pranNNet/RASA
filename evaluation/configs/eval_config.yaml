@@ -3,35 +3,68 @@
 data: experiments/rasa/dataset_config.yaml   # sample_dir, split, gamma, step_stride (truth is read at full res). Another test set: --data
 split: test
 steps: 120          # rollout length in snapshots from frame 0
-score_res: 128      # prediction and truth are box-averaged to this before scoring (an entry can override it)
+score_res: 256      # the model grid (Nx). Prediction and truth are box-averaged to this before scoring (an entry can override it)
 corr_threshold: 0.8 # corr_time: first snapshot where the Pearson correlation drops below this (PDE-Refiner uses 0.8 / 0.9)
 shock:
   threshold: 0.1    # shock cell: per-cell |grad log P| above this
   band: 2           # shock band = true shock cells grown by this many cells
+failure:            # a rollout has failed once the worst block's RMSE is above limit x the standard deviation of the whole true field, or it blew up
+  blocks: 8         # square blocks along y (8 = 32 x 32 cells on a 256 grid)
+  limit: 1.0        # set on 168 validation rollouts: 0.74 at most without a blowup, all 3 blowups passed 1.0 first
 spectrum:           # density-weighted kinetic energy spectrum, pred vs true, on the model grid (Nx). Remove to skip
   steps: [30, 60, 120]
   region: [0.25, 0.75, 0.25, 0.75]   # [x0, x1, y0, y1] fractions of the domain, square (centre: the roll-ups); null = whole domain
-  bands: [1, 3, 10, 32]              # band_energy edges in cycles per region (log-spaced: large, medium, small scales). null = skip
+  bands: [1, 3, 10, 32, 64]          # band_energy edges in cycles per region (large, medium, small, finest scales: waves of 2 to 4 cells). null = skip
 out_dir: results/   # one <label>.npz per model (another test set: results/<dataset folder name>/)
 
+filters:            # settings of model/damping.py, for the damping key of an entry
+  bt_rasa: &bt_filter {sensor_least: 0.002, sensor_window: 13, sensor_peaks: 3}
+  bw_rasa: &bw_filter {sensor_least: 0.02, sensor_window: 13, sensor_peaks: 3}
+  conservative: &conservative_filter {sensor_least: 0.02, sensor_window: 13, sensor_peaks: 3}
+
 models:             # by family; pick families with --families (default: all). Comment out models without a model.pt yet
+  final:            # the paper's models: seeds, with and without the filter at inference, and the retrained ablations
+    - {label: BT-RASA, config: experiments/bt_rasa/config.yaml}   # seed 0
+    - {label: BT-RASA-seed1, config: experiments/seeds/bt_rasa_seed1/config.yaml}
+    - {label: BT-RASA-seed2, config: experiments/seeds/bt_rasa_seed2/config.yaml}
+    - {label: BT-RASA-filter, config: experiments/bt_rasa/config.yaml, damping: *bt_filter}
+    - {label: BT-RASA-seed1-filter, config: experiments/seeds/bt_rasa_seed1/config.yaml, damping: *bt_filter}
+    - {label: BT-RASA-seed2-filter, config: experiments/seeds/bt_rasa_seed2/config.yaml, damping: *bt_filter}
+    - {label: BW-RASA, config: experiments/bw_rasa/config.yaml}   # seed 0
+    - {label: BW-RASA-filter, config: experiments/bw_rasa/config.yaml, damping: *bw_filter}
+    - {label: BT-RASA-C, config: experiments/bt_rasa_c/config.yaml}
+    - {label: BT-RASA-C-filter, config: experiments/bt_rasa_c/config.yaml, damping: *conservative_filter}
+    - {label: BT-RASA-levels-2, config: experiments/ablations/levels_2/config.yaml}   # seed 0
+    - {label: BT-RASA-feature-keys, config: experiments/ablations/feature_keys/config.yaml}
+    - {label: BT-RASA-learned-values, config: experiments/ablations/learned_values/config.yaml}
+    - {label: BT-RASA-own-taps-9, config: experiments/ablations/own_taps_9/config.yaml}
+    # not trained yet:
+    # - {label: BW-RASA-seed1, config: experiments/seeds/bw_rasa_seed1/config.yaml}
+    # - {label: BW-RASA-seed2, config: experiments/seeds/bw_rasa_seed2/config.yaml}
+    # - {label: BW-RASA-seed1-filter, config: experiments/seeds/bw_rasa_seed1/config.yaml, damping: *bw_filter}
+    # - {label: BW-RASA-seed2-filter, config: experiments/seeds/bw_rasa_seed2/config.yaml, damping: *bw_filter}
+    # - {label: BT-RASA-levels-2-seed1, config: experiments/seeds/levels_2_seed1/config.yaml}
+    # - {label: BT-RASA-levels-2-seed2, config: experiments/seeds/levels_2_seed2/config.yaml}
+    # - {label: BW-RASA-C, config: experiments/bw_rasa_c/config.yaml}
+    # - {label: BW-RASA-C-fluxes, config: experiments/bw_rasa_c_fluxes/config.yaml}
+  # not trained yet (uncomment the family line too):
+  # baselines:
+  #   - {label: FNO, config: experiments/baselines/fno/config.yaml}   # seed 0
+  #   - {label: FNO-seed1, config: experiments/seeds/fno_seed1/config.yaml}
+  #   - {label: FNO-seed2, config: experiments/seeds/fno_seed2/config.yaml}
+  #   - {label: U-Net, config: experiments/baselines/unet/config.yaml}   # seed 0
+  #   - {label: U-Net-seed1, config: experiments/seeds/unet_seed1/config.yaml}
+  #   - {label: U-Net-seed2, config: experiments/seeds/unet_seed2/config.yaml}
   rasa_v1:          # RASA v1.1
     - {label: RASA, config: experiments/rasa/config.yaml}
     - {label: RPA, config: experiments/rpa/config.yaml}
   bt_rasa:
-    - {label: BT-RASA, config: experiments/bt_rasa/config.yaml}
     - {label: BT-RASA-base, config: experiments/bt_rasa_base/config.yaml}
-  bt_rasa_ablations:   # BT-RASA seeds (BT-RASA itself is seed 0) and the trained ablations
-    - {label: BT-RASA-seed1, config: experiments/seeds/bt_rasa_seed1/config.yaml}
-    - {label: BT-RASA-seed2, config: experiments/seeds/bt_rasa_seed2/config.yaml}
+  bt_rasa_ablations:   # trained ablations that are not retrained for the paper (old data split and schedule)
     - {label: BT-RASA-standard-router, config: experiments/ablations/standard_router/config.yaml}
     - {label: BT-RASA-no-tap-norm, config: experiments/ablations/no_tap_norm/config.yaml}
-    - {label: BT-RASA-feature-keys, config: experiments/ablations/feature_keys/config.yaml}
-    - {label: BT-RASA-learned-values, config: experiments/ablations/learned_values/config.yaml}
     - {label: BT-RASA-no-level-input, config: experiments/ablations/no_level_input/config.yaml}
-    - {label: BT-RASA-own-taps-9, config: experiments/ablations/own_taps_9/config.yaml}
     - {label: BT-RASA-levels-1, config: experiments/ablations/levels_1/config.yaml}
-    - {label: BT-RASA-levels-2, config: experiments/ablations/levels_2/config.yaml}
     - {label: BT-RASA-no-grad-loss, config: experiments/ablations/no_grad_loss/config.yaml}
     - {label: BT-RASA-no-ring-k12, config: experiments/ablations/no_ring_k12/config.yaml, k: [1, 2]}   # k = 2 -> BT-RASA-no-ring-k12_k2.npz
     - {label: BT-RASA-no-level-input-seed1, config: experiments/seeds/no_level_input_seed1/config.yaml}
@@ -46,6 +79,7 @@ models:             # by family; pick families with --families (default: all). C
     - {label: BT-RASA-area-level-weights, config: experiments/ablations/area_level_weights/config.yaml}
   # Optional entry keys: k: [1, 2] (models that take a step size), score_res: 64, weights: <file>,
   # substeps: 2 (dt / 2, two calls per snapshot), boundary_condition: periodic (ghost cells wrap; default outflow),
+  # damping: <filter settings>,
   # precomputed: <folder of saved solver runs> (see evaluate.py). Example solver references:
   # solver:
   #   - {label: WENO 128, precomputed: results/solver/weno_128, config: experiments/bt_rasa/config.yaml}

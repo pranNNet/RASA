@@ -16,6 +16,7 @@ from model.consistency import build_levels, level_consistency
 from model.refinement import refinement_masks
 from model.stencil import gather_stencil, CENTER
 from model.damping import damp_oscillations
+from model.walls import add_walls
 
 
 
@@ -29,6 +30,9 @@ class RASA(nn.Module):
         self.P_inf = cfg['physics']['scale']['P_inf']
         self.a_inf = (self.gamma * self.P_inf / self.rho_inf) ** 0.5
         self.bc = cfg['physics'].get('boundary_condition', 'outflow')   # ghost cells: outflow | periodic
+        if isinstance(self.bc, dict):       # walls, per side, and solid blocks (model/walls.py)
+            add_walls(self, self.bc)
+            self.bc = 'outflow'             # what the network code sees; walls are added around forward
         self.damping = cfg.get('damping')   # settings of model/damping.py, None = off
         self.out_scale = self.a_inf * cfg['physics']['domain']['dt'] / min(cfg['physics']['domain']['Ly'], cfg['physics']['domain']['Lx'])
 

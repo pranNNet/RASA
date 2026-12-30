@@ -23,6 +23,8 @@ from model.bt_rasa_c.bt_rasa_c import BTRASAC
 from model.ls_rasa.ls_rasa import LSRASA
 from model.fr_rasa.fr_rasa import FRRASA
 from model.bw_rasa.bw_rasa import BWRASA
+from model.bw_rasa_c.bw_rasa_c import BWRASAC
+from model.baselines.baselines import Baseline
 from train.dataset import RASADataset
 from train.loss import per_level_loss
 
@@ -32,7 +34,8 @@ def stages(train_cfg):
 MODELS = {'RASA': RASA, 'RPA': RPA, 
           'RPAC': RPAC, 'RFA': RFA, 
           'BT-RASA': BTRASA, 'BT-RASA-base': BTRASABase, 'BT-RASA-C': BTRASAC,
-          'LS-RASA': LSRASA, 'FR-RASA': FRRASA, 'BW-RASA': BWRASA}   # model_cfg['type'] -> class
+          'LS-RASA': LSRASA, 'FR-RASA': FRRASA, 'BW-RASA': BWRASA, 'BW-RASA-C': BWRASAC,
+          'FNO': Baseline, 'U-Net': Baseline}   # model_cfg['type'] -> class
 
 # Helper
 def sample_k(k_max, how='uniform', generator=None):

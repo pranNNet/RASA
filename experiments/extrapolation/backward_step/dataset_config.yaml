@@ -1,0 +1,15 @@
+# Test-only dataset for the generalisation tests (plans/step_flow_test_plan.md): a plane shock (Mach 1.2 to 1.35) passing a backward-facing step, 384 x 256 cells, 240 snapshots after the first.
+# Solid cells keep their initial values.
+# Same format as experiments/rasa/dataset_config.yaml. Used through --data (evaluate.py, physics_tests.py).
+sample_dir: data/extrapolation/backward_step/samples
+gamma: 1.4
+step_stride: 1         # model step in snapshots (snapshot = 5 * 5e-4 = 0.0025)
+split:                 # every sample is a test sample
+  train: 0
+  val: 0
+  test: 15
+title: Backward-facing step   # evaluate.py and plot_eval.py read this and the entries below
+steps: 240             # rollout length in snapshots
+boundary_condition:
+  y_lo: slip_wall
+  solid_blocks: [[0, 0.5, 0, 0.25]]   # [x0, x1, y0, y1]

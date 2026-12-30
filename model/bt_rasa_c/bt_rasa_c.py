@@ -181,14 +181,14 @@ class BTRASAC(BTRASA):
     def face_lists(self, M, cov):
         '''
         M, cov [B, n, n] as level_faces -> what graphed_faces computes, as index lists (the only part with varying sizes):
-        cell [Q] flat index of M's cells and their ring in [B, w, w], the grid with P ghost cells per side (w = n + 2P)
+        cell [Q] flat index of M's cells and their ring in [B, h, w], the grid with P ghost cells per side
         tap [Q, K] flat index of their taps in the same grid with 2 more ghost cells per side
-        face [E] flat index in [2 axes, B, w, w] of the faces that get dissipation, left, right [E] rows of their cells in cell
+        face [E] flat index in [2 axes, B, h, w] of the faces that get dissipation, left, right [E] rows of their cells in cell
         Q and E are padded with repeats of the first entry, so few sizes occur.
         '''
         P = self.cfg['refine']['block_size']
         M, cov = F.pad(M, (P, P, P, P)), F.pad(cov, (P, P, P, P))
-        w, size = M.shape[-1], M.numel()
+        h, w, size = M.shape[-2], M.shape[-1], M.numel()
 
         cell = (M | ring(M, cov)).flatten().nonzero()[:, 0]
         row = torch.zeros(size, dtype=torch.long, device=M.device)
@@ -196,9 +196,9 @@ class BTRASAC(BTRASA):
         face = self.dissipation_faces(M, cov).flatten().nonzero()[:, 0]
         cell, face = (torch.cat([t, t[:1].expand(padded_count(len(t), self.cfg) - len(t))]) for t in (cell, face))
 
-        b, i, j = cell // w**2, cell // w % w, cell % w
+        b, i, j = cell // (h * w), cell // w % h, cell % w
         di, dj = self.Heads.offsets.long().unbind(1)
-        tap = (b[:, None] * (w + 4) + i[:, None] + 2 + di) * (w + 4) + j[:, None] + 2 + dj
+        tap = (b[:, None] * (h + 4) + i[:, None] + 2 + di) * (w + 4) + j[:, None] + 2 + dj
         left = face % size
         return cell, tap, face, row[left], row[left + torch.where(face >= size, 1, w)]      # y-face: next column, x-face: next row
 
@@ -207,20 +207,21 @@ class BTRASAC(BTRASA):
         level_faces from face_lists as one CUDA graph: taps, network pass, dissipation, faces
         -> all faces of the level, Fx [B, 4, n+1, n], Fy [B, 4, n, n+1]
         '''
-        P, B_, w = self.cfg['refine']['block_size'], X.shape[0], X.shape[-1] + 2 * self.cfg['refine']['block_size']
+        P, B_ = self.cfg['refine']['block_size'], X.shape[0]
+        n, w = X.shape[-2] + 2 * P, X.shape[-1] + 2 * P
         k = self.a_inf * self.Encoder.dt / (2**l * self.Encoder.dx)
 
         def faces(X, cell, tap, face, left, right):
             taps = ghost_pad(ghost_pad(X, P, self.bc), 2, self.bc).permute(0, 2, 3, 1).reshape(-1, 4)[tap]   # [Q, K, 4]
             y = self.network()(taps, l)[0]
             x, h = taps[:, CENTER], y[:, 8:]
-            A, D = X.new_zeros(8, B_ * w * w), X.new_zeros(4, 2 * B_ * w * w)
+            A, D = X.new_zeros(8, B_ * n * w), X.new_zeros(4, 2 * B_ * n * w)
             A[:, cell] = y[:, :8].T
-            D[:, face] = self.face_dissipation(x[left], x[right], h[left], h[right], face >= B_ * w * w, k).T
-            A, D = A.view(2, 4, B_, w, w).transpose(1, 2), D.view(4, 2, B_, w, w).permute(1, 2, 0, 3, 4)     # [axis, B, var, w, w]
+            D[:, face] = self.face_dissipation(x[left], x[right], h[left], h[right], face >= B_ * n * w, k).T
+            A, D = A.view(2, 4, B_, n, w).transpose(1, 2), D.view(4, 2, B_, n, w).permute(1, 2, 0, 3, 4)     # [axis, B, var, n, w]
             Fx = A[0, :, :, :-1] + A[0, :, :, 1:] + D[0, :, :, :-1]
             Fy = A[1, ..., :-1] + A[1, ..., 1:] + D[1, ..., :-1]
-            return Fx[:, :, P - 1:w - P, P:w - P], Fy[:, :, P:w - P, P - 1:w - P]
+            return Fx[:, :, P - 1:n - P, P:w - P], Fy[:, :, P:n - P, P - 1:w - P]
 
         key = ('level_faces', l, tuple(X.shape), len(lists[0]), len(lists[2]), k, self.Dissipation.beta_max,
                self.dissipation_net() is not self.Dissipation)
@@ -248,12 +249,12 @@ class BTRASAC(BTRASA):
         X = ghost_pad(X, P, self.bc)
         M, cov = F.pad(M, (P, P, P, P)), F.pad(cov, (P, P, P, P))       # ghost cells: False
 
-        B_, _, n, _ = X.shape
+        B_, _, n, w = X.shape
         k = self.a_inf * self.Encoder.dt / (2**l * self.Encoder.dx)
         taps, (b, i, j), keep = self.gather(X, M | ring(M, cov))    # whole tiles of M and its ring (ghosts too)
 
-        A = X.new_zeros(B_, 2, 4, n, n)                 # central sends [B, axis, var, n, n]
-        pos = torch.full((B_, n, n), -1, dtype=torch.long, device=X.device)   # row of each cell in h
+        A = X.new_zeros(B_, 2, 4, n, w)                 # central sends [B, axis, var, n, w]
+        pos = torch.full((B_, n, w), -1, dtype=torch.long, device=X.device)   # row of each cell in h
         W, h = [], X.new_zeros(0, self.cfg['attn']['d_model'])
         on = keep.nonzero(as_tuple=True)[0]             # one GPU -> CPU sync, not one per boolean index
         if len(on):
@@ -267,12 +268,12 @@ class BTRASAC(BTRASA):
             pos[b, i, j] = torch.arange(len(b), device=X.device)
             if W:                                       # M cells only, row-major
                 sel = M[b, i, j]
-                order = ((b * n + i) * n + j)[sel].argsort()
+                order = ((b * n + i) * w + j)[sel].argsort()
                 W = [w[:nq][sel][order] for w in W]
 
         # dissipation, x- and y-faces in one pass
         face = self.dissipation_faces(M, cov)
-        D = X.new_zeros(2, B_, 4, n, n)
+        D = X.new_zeros(2, B_, 4, n, w)
         axis, fb, fi, fj = face.nonzero(as_tuple=True)
         nf = len(fb)
         if nf:
@@ -288,7 +289,7 @@ class BTRASAC(BTRASA):
         Fy_int = A[:, 1, :, :, :-1] + A[:, 1, :, :, 1:] + D[1, :, :, :, :-1]
 
         # cut the ghost cells off again: the first and last face left are the domain edges
-        Fx_int, Fy_int, edges = split_edges(Fx_int[:, :, P - 1:n - P, P:n - P], Fy_int[:, :, P:n - P, P - 1:n - P])
+        Fx_int, Fy_int, edges = split_edges(Fx_int[:, :, P - 1:n - P, P:w - P], Fy_int[:, :, P:n - P, P - 1:w - P])
         return Fx_int, Fy_int, W, edges
 
     def forward(self, X0, return_levels=False, return_attn=False):

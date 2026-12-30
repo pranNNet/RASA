@@ -9,3 +9,5 @@ split:                 # every sample is a test sample
   train: 0
   val: 0
   test: 15
+title: Longer rollouts   # evaluate.py and plot_eval.py read this and the entries below
+steps: 240             # rollout length in snapshots

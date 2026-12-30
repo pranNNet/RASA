@@ -1,0 +1,63 @@
+# FNO seed run: same as experiments/baselines/fno/train_config.yaml (5-stage schedule) except run.seed.
+
+data:
+  config: ./experiments/bt_rasa/dataset_config.yaml   # sample_dir, split, gamma, step_stride
+
+batch:
+  size: 16   # 2-4 locally (8 GB), 8-16 on A100/A6000
+  num_workers: 4
+  epoch_fraction: 0.5 # each epoch draws a fresh random half of the train windows
+
+optim:
+  lr: 1.0e-3
+  weight_decay: 1.0e-4
+  warmup_steps: 200
+  lr_min: 1.0e-5
+  grad_clip: 1.0
+
+loss:     # L1 per level, one weighted mean
+  boundary_weight: 1.0    # no level boundaries
+  level_weight: [1]       # one level
+  grad_weight: 0.0        # off: no measurable effect (no_grad_loss, one run)
+
+# Pushforward (K_max > 1): each batch picks K in 1..K_max, runs K-1 steps without grad, trains one step.
+# 5-stage schedule shared by all models (master doc, Training): K_max doubles each stage after stage 1.
+stage1:
+  K_max: 1
+  lr: 5.0e-4
+  max_epochs: 250
+  patience: 250      # early stopping, in epochs without val improvement; = max_epochs: off, full cosine decay
+stage2:
+  K_max: 2
+  lr: 1.0e-4
+  max_epochs: 40
+  patience: 40
+stage3:
+  K_max: 4
+  lr: 1.0e-4
+  max_epochs: 40
+  patience: 40
+stage4:
+  K_max: 8
+  lr: 1.0e-4
+  max_epochs: 40
+  patience: 40
+stage5:
+  K_max: 16
+  lr: 1.0e-4
+  max_epochs: 80
+  patience: 80
+
+val:
+  every_epochs: 1
+  rollout_steps: 30
+
+log:
+  tensorboard_dir: runs/   # what to log is still being decided
+  every_steps: 10
+  image_every_epochs: 5
+
+run:
+  seed: 2
+  checkpoint_dir: checkpoints/
+  keep_best: val_loss      # save the checkpoint with the lowest val loss

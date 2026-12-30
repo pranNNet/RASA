@@ -1,0 +1,33 @@
+# U-Net seed run: same as experiments/baselines/unet/config.yaml except name and save dir.
+
+name: U-Net-seed2
+type: U-Net
+model_save_dir: ./experiments/seeds/unet_seed2
+
+network:              # arguments of UNetConvNext
+  stages: 4
+  blocks_per_stage: 2
+  blocks_at_neck: 1
+  init_features: 42
+
+ghost_cells: 16       # per side, filled from the boundary condition and cut off after the network
+
+normalisation:        # model variables (log rho, u, v, log P) over the training split, from tests/quick/baseline_normalisation.py
+  mean: [0.14435, 0.0061366, 0.018428, -0.62893]
+  std: [0.42891, 0.25044, 0.2421, 0.46502]
+  change_std: [0.011076, 0.0054129, 0.0050347, 0.014199]    # RMS change over one step
+
+refine:
+  n_levels: 1         # the whole grid, no refinement (read by the loss and the evaluation suite)
+
+physics:
+  gamma: 1.4
+  domain:
+    Lx: 1.0
+    Ly: 1.0
+    Nx: 256
+    Ny: 256
+    dt: 0.0025
+  scale:
+    rho_inf: 1.0
+    P_inf: 1.0

@@ -7,6 +7,13 @@ backward: true              # also time forward + backward of one step (training
 execution:                  # set on every model, overriding its own config
   chunk_size: 131072
   checkpoint: false          # only matters for backward
+fast:                       # times to quote: one state per call with the speed-ups on (fast_ms). Remove to skip
+  execution: {cuda_graphs: true, compile: true}
+  samples: 3                # the first test samples
+  frames: [0, 40, 80, 120]
+  n_warm: 10                # calls before timing, for every state (graph capture, compile)
+  n_rep: 10
+  rounds: 3                 # every model once per round
 out: results/profile.yaml
 
 # part label -> names timed inside one step. A name is a submodule, a method or 'Module.method' of the
@@ -28,8 +35,15 @@ models:
   - {label: RPAC, config: experiments/rpac/config.yaml}
   - {label: RFA, config: experiments/rfa/config.yaml}
   - {label: BT-RASA, config: experiments/bt_rasa/config.yaml}
+  - {label: BT-RASA-filter, config: experiments/bt_rasa/config.yaml, damping: {sensor_least: 0.002, sensor_window: 13, sensor_peaks: 3}}
+  - {label: BW-RASA, config: experiments/bw_rasa/config.yaml}
+  - {label: BW-RASA-filter, config: experiments/bw_rasa/config.yaml, damping: {sensor_least: 0.02, sensor_window: 13, sensor_peaks: 3}}
+  - {label: BT-RASA-C, config: experiments/bt_rasa_c/config.yaml}
+  - {label: BT-RASA-C-filter, config: experiments/bt_rasa_c/config.yaml, damping: {sensor_least: 0.02, sensor_window: 13, sensor_peaks: 3}}
   - {label: BT-RASA-base, config: experiments/bt_rasa_base/config.yaml}
   - {label: BT-RASA-standard-router, config: experiments/ablations/standard_router/config.yaml}
   - {label: BT-RASA-levels-1, config: experiments/ablations/levels_1/config.yaml}
   - {label: BT-RASA-levels-2, config: experiments/ablations/levels_2/config.yaml}
   - {label: LS-RASA, config: experiments/ls_rasa/config.yaml}
+  - {label: FNO, config: experiments/baselines/fno/config.yaml}
+  - {label: U-Net, config: experiments/baselines/unet/config.yaml}

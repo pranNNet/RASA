@@ -9,6 +9,11 @@ Metrics only some models have (conservative: shock_dist, budget_err, floor; bloc
 the models that have them; a metric no model has is skipped.
 
 Run from rasa/:  python -m evaluation.plot_eval results/*.npz --out results/plots/
+                 python -m evaluation.plot_eval results/BT-RASA.npz results/*/BT-RASA.npz --test-sets --out results/plots/
+--test-sets: only vrmse_by_test_set.png, from results on several test sets. Test sets along x (title of the dataset config), one
+colour per model, one dot per sample: VRMSE at the last scored snapshot, mean over the 4 variables (1 = as wrong as predicting the
+true field's mean everywhere). Above the axes: how many samples failed (evaluate.py's failed_step; blowups if a file lacks it).
+Samples that blew up have no dot.
 '''
 import os
 
@@ -102,7 +107,7 @@ def plot_metric(results, key, out):
     titles, ylabel = PLOTS[key]
     if key == 'band_energy':       # one panel per wavenumber band, edges from the results file
         e = next(r['band_edges'] for r in results.values() if has(r, key))
-        names = ['large', 'medium', 'small'] if len(e) == 4 else [''] * (len(e) - 1)
+        names = ['large', 'medium', 'small', 'finest'][:len(e) - 1] if len(e) in (4, 5) else [''] * (len(e) - 1)
         titles = [f'{n} scales (k = {a}-{b - 1})'.strip() for n, a, b in zip(names, e[:-1], e[1:])]
     n = len(titles) if titles else 1
     fig, axes = plt.subplots(1, n, figsize=(4 * n, 3.5), squeeze=False)
@@ -158,13 +163,14 @@ def plot_spectrum(results, out):
 
 def summary_table(results, steps):
     '''Markdown table: mean L1 (all vars), shock IoU, energy error at the given steps, plus blowups, mean correlation
-    time (snapshots, mean over samples and variables), mean queries,
+    time (snapshots, mean over samples and variables), failed rollouts (blowups included), mean queries,
     computed cells, step time, peak memory, w and padding cells. Columns only some models have (shock distance,
     worst energy budget error, floored cells per step) are added when any model has them; others show '-'.'''
     any_ = lambda key: any(has(r, key) for r in results.values())
     dist, budget, floor = any_('shock_dist'), any_('budget_err'), any_('floor')
+    failed = any('failed_step' in r for r in results.values())
     head = ['model'] + [f'{m} @{s}' for m in ('L1', 'IoU') + (('dist',) if dist else ()) + ('E err',) for s in steps] + \
-           ['blowups', 'corr time'] + (['max E budget'] if budget else []) + (['floored/step'] if floor else []) + \
+           ['blowups'] + (['failed'] if failed else []) + ['corr time'] + (['max E budget'] if budget else []) + (['floored/step'] if floor else []) + \
            ['queries', 'computed', 's/step', 'peak GB', 'w', 'pad cells']
     fmt = lambda x, f='.3g': '-' if not np.isfinite(x) else format(x, f)
     rows = []
@@ -177,7 +183,10 @@ def summary_table(results, steps):
         d = curve(r, 'shock_dist').mean(axis=1) if has(r, 'shock_dist') else nan
         b = r['blowup_step']
         ct = fmt(np.nanmean(r['corr_time']), '.0f') if 'corr_time' in r else '-'
-        row = [label] + at(l1) + at(iou) + (at(d) if dist else []) + at(e) + [f'{(b > 0).sum()}/{len(b)}', ct]
+        row = [label] + at(l1) + at(iou) + (at(d) if dist else []) + at(e) + [f'{(b > 0).sum()}/{len(b)}']
+        if failed:
+            row.append(f"{(r['failed_step'] > 0).sum()}/{len(b)}" if 'failed_step' in r else '-')
+        row.append(ct)
         if budget:
             row.append(fmt(np.nanmax(r['budget_err'][..., 3]) if has(r, 'budget_err') else np.nan))
         if floor:
@@ -190,6 +199,62 @@ def summary_table(results, steps):
         rows.append(row)
     lines = ['| ' + ' | '.join(head) + ' |', '|' + '---|' * len(head)]
     return '\n'.join(lines + ['| ' + ' | '.join(row) + ' |' for row in rows])
+
+
+def plot_test_sets(files, out):
+    '''results files of up to about 5 models on any test sets -> vrmse_by_test_set.png'''
+    sets = {}                                   # title -> {label: results}
+    for f in files:
+        (label, r), = load_results([f]).items()
+        models = sets.setdefault(str(r.get('title', 'Test set')), {})
+        assert label not in models, f'{f}: a second result of {label} on this test set'
+        models[label] = r
+    sets = dict(sorted(sets.items(), key=lambda s: s[0] != 'Test set'))      # the original test set first: the yardstick
+    labels = list(dict.fromkeys(m for models in sets.values() for m in models))
+    width = 0.8 / len(labels)
+    fig, ax = plt.subplots(figsize=(1 + 1.7 * len(sets), 4))
+    count = 'failed_step' if all('failed_step' in r for models in sets.values() for r in models.values()) else 'blowup_step'
+    lost, ticks = [], []
+    for x, (title, models) in enumerate(sets.items()):
+        last = 0                                # last scored snapshot
+        for q, label in enumerate(labels):
+            if label not in models:
+                continue
+            r, at = models[label], x + (q - (len(labels) - 1) / 2) * width
+            blew = r['blowup_step'] > 0
+            v = r['vrmse'].mean(axis=2)         # [S, T], mean over the 4 variables
+            reached = np.flatnonzero(np.isfinite(v).any(axis=0))
+            if len(reached):
+                last = max(last, reached[-1] + 1)
+                end = np.where(blew, np.nan, v[:, reached[-1]])
+                ax.plot(at + np.linspace(-0.3, 0.3, len(end)) * width, end, 'o', ms=3.5, mew=0, alpha=0.6, color=f'C{q}')
+                if np.isfinite(end).any():
+                    ax.hlines(np.nanmedian(end), at - 0.38 * width, at + 0.38 * width, color='k', lw=1.5, zorder=3)
+            n_lost = (r[count] > 0).sum()
+            if n_lost:
+                lost.append((at, f'{n_lost}/{len(blew)}', f'C{q}'))
+        ticks.append(f'{title}\nsnapshot {last}')
+    ax.set_yscale('log')
+    ax.axhline(1, color='grey', lw=1, ls=':')
+    ax.annotate('no better than predicting the mean', (0, 1), xycoords=('axes fraction', 'data'), xytext=(4, -3), textcoords='offset points',
+                va='top', fontsize=8, color='grey')
+    if lost:                                    # strip above the axes: failed rollouts
+        for at, n, c in lost:
+            ax.text(at, 1.03, n, transform=ax.get_xaxis_transform(), ha='center', color=c, fontsize=8)
+        ax.text(-0.01, 1.03, 'failed' if count == 'failed_step' else 'blew up', transform=ax.transAxes, ha='right', fontsize=8)
+    for x in range(1, len(sets)):
+        ax.axvline(x - 0.5, color='0.9', lw=1, zorder=0)
+    ax.set_xticks(range(len(sets)), ticks, fontsize=8)
+    ax.tick_params(axis='x', length=0)
+    ax.set_xlim(-0.5, len(sets) - 0.5)
+    ax.set_ylabel('error at the end of the rollout (VRMSE)')
+    fig.suptitle('How accurate is each model on flows it was not trained on?')
+    fig.tight_layout()
+    handles = [Line2D([], [], marker='o', ls='', color=f'C{q}', label=m) for q, m in enumerate(labels)]
+    outside_legend(ax, handles=handles + [Line2D([], [], color='k', lw=1.5, label='median sample')], title='one dot per sample')
+    os.makedirs(out, exist_ok=True)
+    fig.savefig(os.path.join(out, 'vrmse_by_test_set.png'), dpi=120, bbox_inches='tight')
+    plt.close(fig)
 
 
 def load_results(files):
@@ -221,5 +286,9 @@ if __name__ == '__main__':
     p.add_argument('files', nargs='+')
     p.add_argument('--out', default='results/plots/')
     p.add_argument('--steps', type=int, nargs='+', default=[1, 10, 30, 60, 120])
+    p.add_argument('--test-sets', action='store_true', help='only the figure over several test sets')
     args = p.parse_args()
-    main(args.files, args.out, args.steps)
+    if args.test_sets:
+        plot_test_sets(args.files, args.out)
+    else:
+        main(args.files, args.out, args.steps)

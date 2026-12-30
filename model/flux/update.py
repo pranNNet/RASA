@@ -3,7 +3,8 @@ update.py
 
 Shared step after the network for RPA-C, RFA and BT-RASA-C: domain-edge faces, refluxing,
 the parametrized flux limiter (flux.limiter: parametrized), the conservative update and the floor.
-conservative_forward is the forward pass all three call.
+conservative_forward is the forward pass all of them call (BW-RASA-C too).
+With a damping block in the config, the new state goes through damping.conserving_filter, in eval mode only.
 
 Face arrays on a level with n x n cells:
   Fx [B, 4, n+1, n]: Fx[:, :, k, j] is the face between rows k-1 and k (k = 0 and n are domain edges)
@@ -13,6 +14,7 @@ import torch
 import torch.nn.functional as F
 
 from model.consistency import level_consistency, pool_mask, to_conservative
+from model.damping import conserving_filter
 from model.flux.positivity import floor_to_model, ghost_strip, parametrized_limit, too_low
 
 
@@ -117,6 +119,7 @@ def conservative_forward(model, X0_raw, level_faces, return_levels=False, return
     graphs, shape = model.graphs_on(X0_raw), tuple(X0_raw.shape)
     limited = fcfg.get('limiter') == 'parametrized'
     with_out = return_levels or return_attn
+    damping = None if model.training else model.damping
     merged = graphs and limited and not with_out        # everything after the faces as one graph
 
     def start(X0_raw):
@@ -137,14 +140,18 @@ def conservative_forward(model, X0_raw, level_faces, return_levels=False, return
     raw, attn = [], []
     for l, (X, M, cov) in enumerate(zip(Xs, Ms, covs)):
         Fx_int, Fy_int, W, edges = level_faces(X, M, cov, l, return_attn)
+        if hasattr(model, 'close_walls'):                       # model/walls.py: only a pressure push through walls
+            Fx_int, Fy_int = model.close_walls(Fx_int, Fy_int, l)
         raw += [Fx_int, Fy_int, *edges]
         attn.append(W)
 
     floors = fcfg['rho_min'], fcfg['p_min']
 
     def change(*a):
-        '''new levels, masks, raw input -> change of the finest grid'''
+        '''new levels, masks, raw input -> change of the finest grid (filtered if damping is on)'''
         Y0 = level_consistency(list(a[:L]), list(a[L:2 * L]), gamma, fill=fcfg.get('fill', 'bilinear'), bc=model.bc)[0]
+        if damping:
+            Y0 = conserving_filter(Y0, model.bc, gamma, **damping, close_walls=getattr(model, 'close_walls', None))
         return model.from_model_vars(Y0) - a[-1]
 
     def update_and_change(*a):
@@ -172,7 +179,7 @@ def conservative_forward(model, X0_raw, level_faces, return_levels=False, return
         return update_and_change(*Xs, *Ms, *Fxs, *Fys, a[-1]), torch.stack(low).any(), faces
 
     if merged:
-        dX0, low, faces = model.graphed(('finish', shape, tuple(ks), floors, fcfg['theta_eps']), finish, *Xs, *Ms, *covs, *raw, X0_raw)
+        dX0, low, faces = model.graphed(('finish', shape, tuple(ks), floors, fcfg['theta_eps'], str(damping)), finish, *Xs, *Ms, *covs, *raw, X0_raw)
         if not low:                                     # the one GPU -> CPU sync here
             return dX0
         Us = [to_conservative(X, gamma) for X in Xs]
@@ -188,7 +195,7 @@ def conservative_forward(model, X0_raw, level_faces, return_levels=False, return
     # 3. update, 4. level consistency
     if graphs and not with_out:
         Fxs, Fys = zip(*faces)
-        return model.graphed(('update', shape, tuple(ks), floors), update_and_change, *Xs, *Ms, *Fxs, *Fys, X0_raw)
+        return model.graphed(('update', shape, tuple(ks), floors, str(damping)), update_and_change, *Xs, *Ms, *Fxs, *Fys, X0_raw)
 
     X_new, levels, floor = [], [], []
     edge = X0_raw.new_zeros(X0_raw.shape[0], 4)
@@ -204,7 +211,7 @@ def conservative_forward(model, X0_raw, level_faces, return_levels=False, return
         floor.append(n)
 
     inputs = (*X_new, *Ms, X0_raw)
-    dX0 = model.graphed(('change', shape), change, *inputs) if graphs else change(*inputs)
+    dX0 = model.graphed(('change', shape, str(damping)), change, *inputs) if graphs else change(*inputs)
     if not with_out:
         return dX0
     counts = torch.stack(floor + (theta if limited else [])).tolist()     # one GPU -> CPU sync for all counts
